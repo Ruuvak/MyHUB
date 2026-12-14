@@ -67,7 +67,7 @@ fn identity_battery_dpi_and_rates() {
     let dpi = d.dpi.unwrap();
     assert_eq!(
         (dpi.min, dpi.max, dpi.step, dpi.current),
-        (100, 25600, 50, 1600)
+        (100, 8000, 50, 1600)
     );
     let rate = d.report_rate.unwrap();
     assert_eq!(rate.options_hz, vec![1000, 500, 250, 125]);

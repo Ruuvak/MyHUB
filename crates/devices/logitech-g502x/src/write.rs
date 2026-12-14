@@ -10,7 +10,7 @@
 use hidpp::dpi::{self, DpiList};
 use hidpp::report_rate::{self, ReportRateList};
 use hidpp::{EncodeError, FeatureId, ParseError, onboard};
-use myhub_core::OnboardMode;
+use myhub_core::{MYHUB_DPI_MAX, OnboardMode};
 use myhub_transport::{HidLink, HidppSession, SessionError};
 use thiserror::Error;
 
@@ -81,6 +81,9 @@ pub enum WriteError {
     /// The DPI is not in the device's DPI list. Nothing was written.
     #[error("DPI {0} is outside the device's DPI list")]
     DpiOutOfRange(u16),
+    /// The DPI is above the app-wide cap `MYHUB_DPI_MAX`. Nothing was sent.
+    #[error("DPI {0} is above the app limit {MYHUB_DPI_MAX}")]
+    DpiAboveCap(u16),
     /// The rate is not one the device offers. Nothing was written.
     #[error("report rate {0} Hz is not supported by the device")]
     RateOutOfRange(u16),
@@ -123,7 +126,13 @@ fn feature_version<L: HidLink>(
 }
 
 /// Sets the current DPI of sensor 0 and returns the verified value.
+///
+/// A value above `MYHUB_DPI_MAX` is refused before any request is built, even
+/// when the device's own list allows it.
 pub fn set_dpi<L: HidLink>(session: &mut HidppSession<L>, dpi: u16) -> Result<u16, WriteError> {
+    if dpi > MYHUB_DPI_MAX {
+        return Err(WriteError::DpiAboveCap(dpi));
+    }
     require_host_mode(session)?;
     let feature = FeatureId::ADJUSTABLE_DPI;
     let version = feature_version(session, feature)?;

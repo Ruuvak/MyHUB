@@ -304,7 +304,7 @@ fn set_dpi_sends_exactly_these_four_frames() {
 
 #[test]
 fn set_dpi_accepts_the_range_ends_and_steps() {
-    for dpi in [100u16, 150, 25_600] {
+    for dpi in [100u16, 150, 8_000] {
         let (mut session, handle, _) = host_session();
         {
             let mut state = handle.borrow_mut();
@@ -317,8 +317,8 @@ fn set_dpi_accepts_the_range_ends_and_steps() {
 
 #[test]
 fn set_dpi_refuses_values_outside_the_list_before_any_set_frame() {
-    // Range 100..=25600 step 50.
-    for dpi in [0u16, 50, 99, 101, 1201, 25_650, 26_000, u16::MAX] {
+    // Range 100..=25600 step 50 (the app cap is tested separately).
+    for dpi in [0u16, 50, 99, 101, 1201, 7_999] {
         let (mut session, handle, base) = host_session();
         assert_eq!(
             set_dpi(&mut session, dpi),
@@ -327,6 +327,19 @@ fn set_dpi_refuses_values_outside_the_list_before_any_set_frame() {
         let writes = writes_after(&handle, base);
         assert_eq!(writes, vec![mode_tx(), dpi_list_tx()], "dpi {dpi}");
         assert!(!writes.iter().any(|w| is_set_frame(w)));
+    }
+}
+
+#[test]
+fn set_dpi_above_the_app_cap_is_refused_before_any_frame() {
+    // 8050 is the next valid step above 8000; 25600 is in the device's own list.
+    for dpi in [8_050u16, 25_600, u16::MAX] {
+        let (mut session, handle, base) = host_session();
+        assert_eq!(
+            set_dpi(&mut session, dpi),
+            Err(WriteError::DpiAboveCap(dpi))
+        );
+        assert!(writes_after(&handle, base).is_empty(), "dpi {dpi}");
     }
 }
 

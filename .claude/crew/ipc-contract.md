@@ -17,13 +17,13 @@ DeviceDetail = DeviceSummary & {
   updatedAtMs: number             // unix ms of the last successful read
   illustration: string | null     // UI illustration key, "g502x" for this mouse
   battery: { percent: number } | null
-  dpi: { min: number; max: number; step: number; current: number } | null
+  dpi: { min: number; max: number; step: number; current: number } | null   // max = min(device max, 8000): MYHUB_DPI_MAX is an app cap; current may exceed it if the mouse already runs higher
   reportRate: { optionsHz: number[]; currentHz: number } | null
   onboard: {
     mode: "host" | "onboard" | null          // 0x8100 fn2: 2 host, 1 onboard, else null
     activeProfile: number | null             // 0x8100 fn4 sector 0x0001..0x0005 -> 1..5, else null
     buttonCount: number                      // from 0x8100 info (11)
-    profiles: ProfileInfo[]                  // user profiles 1..N, then ROM profiles
+    profiles: ProfileInfo[]                  // user profiles 1..N, then ROM profiles; a profile whose sector CRC is bad after one re-read is left out (no levels are shown for it)
   } | null
 }
 
@@ -88,7 +88,7 @@ DeviceDetail.onboard gains: writableProfile: number | null   // active profile n
 New command:
 save_profile_to_mouse({ id, dpiLevels?: number[5], defaultDpiIndex?: number, shiftDpiIndex?: number, reportRateHz?: number }) -> { detail: DeviceDetail; outcome: "written" | "unchanged"; backupPath: string | null }
 Rules: requires settings.allowDeviceWrites and connected; target = active profile only if onboard.writableProfile != null (never 0x0001/0x0002, never the directory); runs in the worker with the existing write rules; backup of the target sector to <app_data>/backups/<deviceId>/<utc timestamp>_sector_<hex>.json before any frame (keep the newest 50); identical image = no write; after a write the worker re-selects the same profile via fn3 and re-reads the detail [INF: the mouse may not reload the active sector otherwise].
-New error codes: "profileNotWritable", "notOnboardMode", "backupFailed", "flashWriteFailed:<restored|restoreFailed|notNeeded|unknown>", "savedReselectFailed". "flashWriteFailed:unknown" = the link was lost mid-sequence or no restore was possible, sector state unknown, re-read before any further write. "savedReselectFailed:<active sector as 0x000N, or unknown>" = the new values are on the flash but the reload (switch to another profile and back) did not end on the saved profile; the suffix says which profile the mouse is on now. The save result gains reloaded: boolean; when false (no other enabled profile) the new values apply after a profile switch. A save that times out on the caller side ("deviceError:timeout") means state unknown, never "nothing written"; the UI re-reads. A request the mouse cannot take (levels not 5, rate not 1000/500/250/125, DPI not allowed, index above 4, level 0) is "outOfRange" before any frame. The backup path is returned for "unchanged" too (the backup is taken before the comparison). Backup JSON: sector is a number. Pruning keeps the newest 50 per device plus the oldest backup of each sector forever.
+New error codes: "profileNotWritable", "notOnboardMode", "backupFailed", "flashWriteFailed:<restored|restoreFailed|notNeeded|unknown>", "savedReselectFailed". "flashWriteFailed:unknown" = the link was lost mid-sequence or no restore was possible, sector state unknown, re-read before any further write. "savedReselectFailed:<active sector as 0x000N, or unknown>" = the new values are on the flash but the reload (switch to another profile and back) did not end on the saved profile; the suffix says which profile the mouse is on now. The save result gains reloaded: boolean; when false (no other enabled profile) the new values apply after a profile switch. A save that times out on the caller side ("deviceError:timeout") means state unknown, never "nothing written"; the UI re-reads. A request the mouse cannot take (levels not 5, rate not 1000/500/250/125, DPI not allowed, any DPI or level above 8000 (MYHUB_DPI_MAX), index above 4, level 0) is "outOfRange" before any frame. The backup path is returned for "unchanged" too (the backup is taken before the comparison). Backup JSON: sector is a number. Pruning keeps the newest 50 per device plus the oldest backup of each sector forever.
 UI: the DPI and rate editors stage edits locally; "Zapisz na mysz" is the only action that writes flash, enabled only when writableProfile != null and there are changes. No write on slider drag.
 
 ## Temporary mode (HOST) behind an explicit switch (user decision 2026-10-15, replaces the lazy host switch)

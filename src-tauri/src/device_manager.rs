@@ -36,7 +36,9 @@ use logitech_g502x::{
     SectorWriteError, Snapshot, WriteError, onboard_mode, parse_battery_status, read_snapshot,
     save_active_profile, set_dpi, set_onboard_mode, set_report_rate, to_detail,
 };
-use myhub_core::{CellCharging, Connection, DeviceDetail, DevicePrefs, DeviceSummary, OnboardMode};
+use myhub_core::{
+    CellCharging, Connection, DeviceDetail, DevicePrefs, DeviceSummary, MYHUB_DPI_MAX, OnboardMode,
+};
 use myhub_transport::{
     ErrorFamily, HidApi, HidLink, HidapiLink, HidapiSession, HidppSession, SessionError,
     connection_notification, find_receivers,
@@ -948,12 +950,34 @@ enum WriteFailure {
     Lost(LinkLost),
 }
 
+/// The active sector a snapshot stores (0x8100 fn4, first two bytes).
+fn snapshot_active_sector(snapshot: &Snapshot) -> Option<u16> {
+    let hex = snapshot.onboard.active_profile_raw_hex.as_deref()?;
+    u16::from_str_radix(hex.get(0..4)?, 16).ok()
+}
+
+/// DPI levels of the valid profile stored for `sector`; `None` when the
+/// snapshot has no valid profile there (bad CRC, not parsed).
+fn profile_levels(snapshot: &Snapshot, sector: u16) -> Option<[u16; 5]> {
+    let key = format!("0x{sector:04x}");
+    snapshot
+        .onboard
+        .profiles
+        .iter()
+        .find(|p| p.sector == key)?
+        .profile
+        .as_ref()
+        .map(|p| p.dpi_levels)
+}
+
 /// Maps a driver error to the contract error codes. `deviceError:<code>` carries
 /// the HID++ error code in decimal; other device-side failures carry a word.
 fn classify_write_error(e: WriteError) -> WriteFailure {
     let code = match e {
         WriteError::NotHostMode => "notHostMode".to_owned(),
-        WriteError::DpiOutOfRange(_) | WriteError::RateOutOfRange(_) => "outOfRange".to_owned(),
+        WriteError::DpiOutOfRange(_)
+        | WriteError::RateOutOfRange(_)
+        | WriteError::DpiAboveCap(_) => "outOfRange".to_owned(),
         WriteError::VerifyFailed { .. } => "verifyFailed".to_owned(),
         WriteError::Encode(_) => "deviceError:encode".to_owned(),
         WriteError::Parse(_) => "deviceError:parse".to_owned(),
@@ -1022,7 +1046,7 @@ fn classify_save_error(e: SaveError) -> WriteFailure {
         SaveError::Write(w) => match w {
             SectorWriteError::Backup(_) => refused("backupFailed"),
             // Range, index and level-zero refusals.
-            SectorWriteError::Patch(_) => refused("outOfRange"),
+            SectorWriteError::Patch(_) | SectorWriteError::DpiAboveCap(_) => refused("outOfRange"),
             // A receiver link error mid-sequence (in the write, the read-back or
             // the restore): nothing reliable could be done, the sector state is
             // unknown (the dead link shows up at the next poll).
@@ -1071,6 +1095,7 @@ fn nothing_written(e: &SaveError) -> bool {
             | SaveError::Write(
                 SectorWriteError::Backup(_)
                     | SectorWriteError::Patch(_)
+                    | SectorWriteError::DpiAboveCap(_)
                     | SectorWriteError::SectorNotAllowed(_)
                     | SectorWriteError::UnsupportedFormat(_)
                     | SectorWriteError::SectorSize(_)
@@ -1091,6 +1116,12 @@ impl SaveRequest {
         let dpi_levels = match &self.dpi_levels {
             None => None,
             Some(levels) => {
+                if let Some(d) = levels.iter().find(|d| **d > MYHUB_DPI_MAX) {
+                    log_line!(
+                        "myhub: profile save refused: DPI level {d} is above the app limit {MYHUB_DPI_MAX}"
+                    );
+                    return Err(out_of_range());
+                }
                 Some(<[u16; 5]>::try_from(levels.as_slice()).map_err(|_| out_of_range())?)
             }
         };
@@ -1328,6 +1359,9 @@ struct Device<L: HidLink> {
     fresh_read: bool,
     /// The last save returned the mouse from app control to onboard mode.
     returned_from_host: bool,
+    /// The restore found a stored DPI above the app cap and did not send it; the
+    /// caller that owns the prefs path removes it from the stored prefs.
+    stale_dpi_pref: bool,
     /// A flash write is running (shared with the manager so shutdown waits).
     flash_in_flight: Arc<AtomicBool>,
     /// A 0x8100 event could not be applied from what is known: confirm with a
@@ -1371,6 +1405,7 @@ impl<L: HidLink> Device<L> {
             fresh_read: false,
             flash_in_flight: Arc::new(AtomicBool::new(false)),
             returned_from_host: false,
+            stale_dpi_pref: false,
             confirm_pending: false,
             unknown_event_logged: false,
             last_restore: None,
@@ -1488,7 +1523,12 @@ impl<L: HidLink> Device<L> {
             .remembered_profile
             .or_else(|| self.active_sector().filter(|s| (1..=5).contains(s)));
         let levels = sector.and_then(|s| self.profile_of(s)).map(|p| {
-            let mut levels: Vec<u16> = p.dpi_levels.iter().copied().filter(|d| *d != 0).collect();
+            let mut levels: Vec<u16> = p
+                .dpi_levels
+                .iter()
+                .copied()
+                .filter(|d| (1..=MYHUB_DPI_MAX).contains(d))
+                .collect();
             levels.sort_unstable();
             levels.dedup();
             levels
@@ -1632,6 +1672,7 @@ impl<L: HidLink> Device<L> {
                 // A link-up while temporary mode is active: the spy is started
                 // again once the snapshot is stored.
                 self.spy_restart_due |= connect && self.host_by_us();
+                self.log_read_findings(&snapshot);
                 self.snapshot = Some(snapshot);
                 self.apply_host_overlay();
                 self.link_up = true;
@@ -1651,6 +1692,31 @@ impl<L: HidLink> Device<L> {
                 self.next_read = now + retry_delay(self.read_failures);
                 Ok(false)
             }
+        }
+    }
+
+    /// Log lines that let a bad DPI read be traced later: every sector whose
+    /// CRC did not match, and a change of the active profile's levels against
+    /// the previous snapshot. No serials; once per full read, never per poll.
+    fn log_read_findings(&self, snapshot: &Snapshot) {
+        for event in &snapshot.onboard.crc_events {
+            log_line!("myhub: {event}");
+        }
+        let Some(previous) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some(sector) = snapshot_active_sector(snapshot)
+            .filter(|s| (1..=5).contains(s))
+            .or(self.remembered_profile)
+        else {
+            return;
+        };
+        let old = profile_levels(previous, sector);
+        let new = profile_levels(snapshot, sector);
+        if old != new {
+            log_line!(
+                "myhub: DPI levels of sector 0x{sector:04x} changed: {old:?} -> {new:?} (None = no valid profile)"
+            );
         }
     }
 
@@ -2006,6 +2072,11 @@ impl<L: HidLink> Device<L> {
                 Ok(())
             }
             Err(e) => {
+                if let WriteError::DpiAboveCap(dpi) = e {
+                    log_line!(
+                        "myhub: DPI write refused: {dpi} is above the app limit {MYHUB_DPI_MAX}"
+                    );
+                }
                 if let WriteError::VerifyFailed { got, .. } = e {
                     // The read back is what the device really uses now.
                     self.apply_value(op, got);
@@ -2340,8 +2411,21 @@ impl<L: HidLink> Device<L> {
             return Ok(log);
         };
         let mut ops = Vec::new();
-        if let Some(dpi) = prefs.dpi.filter(|d| *d != snapshot.dpi.current) {
-            ops.push(WriteOp::Dpi(dpi));
+        // A stored DPI above the app cap is refused, not clamped, and checked
+        // before the comparison with the mouse: it is never sent, the stored
+        // value is marked for removal, and the rest of the restore goes on.
+        match prefs.dpi {
+            Some(dpi) if dpi > MYHUB_DPI_MAX => {
+                self.stale_dpi_pref = true;
+                log_line!(
+                    "myhub: DPI write refused: stored DPI {dpi} is above the app limit {MYHUB_DPI_MAX}; removed from the stored prefs"
+                );
+                log.push(format!(
+                    "restore of Dpi({dpi}) skipped: above the app limit {MYHUB_DPI_MAX}"
+                ));
+            }
+            Some(dpi) if dpi != snapshot.dpi.current => ops.push(WriteOp::Dpi(dpi)),
+            _ => {}
         }
         if let Some(hz) = prefs
             .report_rate_hz
@@ -2358,6 +2442,13 @@ impl<L: HidLink> Device<L> {
                     break;
                 }
             }
+        }
+        if let Some(current) = self.snapshot.as_ref().map(|s| s.dpi.current)
+            && current > MYHUB_DPI_MAX
+        {
+            log_line!(
+                "myhub: the mouse runs {current} DPI, above the app limit {MYHUB_DPI_MAX}; not lowered automatically"
+            );
         }
         Ok(log)
     }
@@ -2775,6 +2866,12 @@ impl Worker {
         )?;
         for line in lines {
             log_line!("myhub: {line}");
+        }
+        if std::mem::take(&mut device.stale_dpi_pref)
+            && let Some(id) = device.detail().map(|d| d.summary.id)
+            && let Some(path) = self.prefs_path(&id)
+        {
+            update_prefs(&path, |prefs| prefs.dpi = None);
         }
         Ok(())
     }

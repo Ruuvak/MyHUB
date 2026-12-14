@@ -1384,6 +1384,46 @@ fn a_press_with_writes_off_or_unknown_levels_changes_nothing() {
 }
 
 #[test]
+fn zero_levels_and_levels_above_the_cap_never_become_a_button_target() {
+    // The bad read seen on a real mouse: [0, 0, 0, 25600, 0] must select nothing.
+    let (mut device, handle) = spy_device();
+    device
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .onboard
+        .profiles
+        .iter_mut()
+        .find(|p| p.sector == "0x0002")
+        .and_then(|p| p.profile.as_mut())
+        .unwrap()
+        .dpi_levels = [0, 0, 0, 25_600, 0];
+    press(&mut device, &handle, &[0x0002, 0x0000, 0x0004]);
+    assert_eq!(device.dpi_target, None);
+    assert!(device.spy_unknown_logged);
+
+    // A level above the cap next to valid ones is dropped, the valid ones stay.
+    let (mut device, handle) = spy_device();
+    device
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .onboard
+        .profiles
+        .iter_mut()
+        .find(|p| p.sector == "0x0002")
+        .and_then(|p| p.profile.as_mut())
+        .unwrap()
+        .dpi_levels = [400, 800, 8_000, 25_600, 0];
+    press(&mut device, &handle, &[0x0002]);
+    assert_eq!(device.dpi_target, Some(8_000));
+    device.dpi_target = None;
+    device.snapshot.as_mut().unwrap().dpi.current = 8_000;
+    press(&mut device, &handle, &[0x0000, 0x0002]);
+    assert_eq!(device.dpi_target, None, "clamped at the capped top level");
+}
+
+#[test]
 fn a_failed_spy_start_keeps_host_mode_and_does_not_fail_the_enter() {
     let (mut device, handle) = read_device();
     onboard_mouse(&handle);
@@ -2184,4 +2224,25 @@ fn the_restore_passes_the_allow_flag_to_enter_and_to_the_writes() {
         .unwrap();
     assert!(hex_frames(&handle, from).len() > 4);
     assert!(device.host_by_us());
+}
+
+#[test]
+fn a_stored_dpi_above_the_cap_is_never_sent_and_is_marked_for_removal() {
+    let (mut device, handle) = start_device();
+    let prefs = DevicePrefs {
+        dpi: Some(25_600),
+        ..host_prefs()
+    };
+    let from = handle.borrow().sent.len();
+    device
+        .restore_app_control(ID, &prefs, true, Instant::now())
+        .unwrap();
+    assert!(set_frames(&handle, from).is_empty(), "no SetSensorDPI sent");
+    assert!(device.stale_dpi_pref);
+    // The rest of the restore still ran (rate 500 Hz differs from 1000 Hz).
+    assert!(
+        hex_frames(&handle, from)
+            .iter()
+            .any(|f| f.starts_with("11010b2b"))
+    );
 }

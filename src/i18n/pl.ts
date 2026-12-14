@@ -145,6 +145,7 @@ export const pl: Messages = {
   "perf.stageDefault": "Domyślny",
   "perf.stageShift": "Shift",
   "perf.stagesNone": "Brak aktywnego profilu, z którego można odczytać poziomy.",
+  "perf.profileUnreadable": "Nie udało się odczytać profilu z myszy. Odśwież odczyt.",
   "perf.rate": "Częstotliwość raportowania",
   "perf.apply": "Zastosuj",
   "perf.dpiSlider": "Suwak DPI",

@@ -19,7 +19,7 @@ pub use onboard_write::{
 };
 pub use snapshot::{
     BatterySnapshot, DpiSnapshot, FeatureRow, OnboardSnapshot, ParsedProfile, RateSnapshot,
-    ReadError, Snapshot, StepStat, read_snapshot,
+    ReadError, SectorCrcEvent, Snapshot, StepStat, read_snapshot,
 };
 pub use spy::{SpyError, SpyLine, SpyReport, describe_spy_payload, spy_capture, spy_stop};
 pub use write::{WriteError, onboard_mode, set_dpi, set_onboard_mode, set_report_rate};

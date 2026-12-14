@@ -88,6 +88,9 @@ pub struct MockState {
     pub override_reply: Option<Vec<Vec<u8>>>,
     /// What the link reports for `short_reports_available`.
     pub short_available: bool,
+    /// One-shot replies per TX frame: the front entry answers the next send of
+    /// that frame instead of `responses`, then it is gone.
+    pub once: HashMap<Vec<u8>, VecDeque<Vec<Vec<u8>>>>,
 }
 
 impl MockState {
@@ -107,11 +110,18 @@ impl HidLink for MockLink {
         state.writes.push(report.to_vec());
         let replies = match state.override_reply.take() {
             Some(frames) => frames,
-            None => state
-                .responses
-                .get(report.as_slice())
-                .unwrap_or_else(|| panic!("unexpected TX with no reply: {}", to_hex(report)))
-                .clone(),
+            None => match state
+                .once
+                .get_mut(report.as_slice())
+                .and_then(VecDeque::pop_front)
+            {
+                Some(frames) => frames,
+                None => state
+                    .responses
+                    .get(report.as_slice())
+                    .unwrap_or_else(|| panic!("unexpected TX with no reply: {}", to_hex(report)))
+                    .clone(),
+            },
         };
         let pre = std::mem::take(&mut state.pre_reply);
         state.inbox.extend(pre);

@@ -7,8 +7,8 @@ use hidpp::dpi::DpiEntry;
 use hidpp::onboard::{Binding, ProfileSector, SpecialFunction, layout_a};
 use myhub_core::{
     BatteryInfo, BatteryLevel, BindingInfo, BindingKind, ChargingState, Connection, DeviceDetail,
-    DeviceKind, DeviceSummary, DpiInfo, OnboardMode, OnboardView, ProfileInfo, ReportRateInfo,
-    SpecialAction,
+    DeviceKind, DeviceSummary, DpiInfo, MYHUB_DPI_MAX, OnboardMode, OnboardView, ProfileInfo,
+    ReportRateInfo, SpecialAction,
 };
 
 use crate::DEVICE_ID;
@@ -101,9 +101,10 @@ fn dpi_info(snapshot: &Snapshot) -> Option<DpiInfo> {
         .entries
         .iter()
         .find_map(|entry| match *entry {
+            // The UI range stops at the app cap, whatever the device allows.
             DpiEntry::Range { min, max, step } => Some(DpiInfo {
                 min,
-                max,
+                max: max.min(MYHUB_DPI_MAX),
                 step,
                 current: snapshot.dpi.current,
             }),

@@ -14,6 +14,15 @@ All notable changes to MyHUB are listed here, newest first. The format follows K
 * Release notes: this file. The release workflow takes the section for the tag as the release body.
 * README brought up to date with the current devices, platforms and tools.
 
+### Changed
+
+* Logitech G502 X: MyHUB sets and saves DPI up to 8000. The mouse accepts up to 25600, a speed at which the cursor is hard to control. A stored DPI above 8000 is not sent to the mouse and is removed from the settings.
+
+### Fixed
+
+* Logitech G502 X: a profile read from the mouse is used only when its checksum matches. A failed check triggers one more read, and a profile that still fails is shown as unreadable. Before, a damaged read could show DPI levels such as 0, 0, 0, 25600, 0, and a DPI button press in app control then set the mouse to 25600.
+* Log file: records profile checksum failures, changes in the DPI levels of the active profile and refused DPI writes.
+
 ## 0.1.1
 
 ### Changed

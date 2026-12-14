@@ -9,7 +9,7 @@ use hidpp::dpi::{self, DpiList};
 use hidpp::onboard::{self, Directory, OnboardInfo, ProfileSector, SectorAssembler};
 use hidpp::policy::read_sector_allowed;
 use hidpp::report_rate::{self, ReportRateList};
-use hidpp::{FeatureId, ParseError, PolicyError};
+use hidpp::{FeatureId, ParseError, PolicyError, crc};
 use myhub_transport::{HidLink, HidppSession, SessionError};
 use serde::Serialize;
 use thiserror::Error;
@@ -89,6 +89,38 @@ pub struct ParsedProfile {
     pub error: Option<String>,
 }
 
+/// A sector whose CRC did not match when it was read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SectorCrcEvent {
+    /// `0x0001` style key.
+    pub sector: String,
+    /// CRC stored in the sector, from the first read.
+    pub stored_crc: u16,
+    /// CRC computed over the sector body, from the first read.
+    pub computed_crc: u16,
+    /// First 16 bytes of the first read, hex.
+    pub first_bytes_hex: String,
+    /// The sector was read a second time.
+    pub retried: bool,
+    /// The second read had a good CRC and replaced the first.
+    pub fixed: bool,
+}
+
+impl std::fmt::Display for SectorCrcEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sector {} CRC mismatch: stored {:#06x}, computed {:#06x}, first bytes {}, retried {}, fixed by retry {}",
+            self.sector,
+            self.stored_crc,
+            self.computed_crc,
+            self.first_bytes_hex,
+            self.retried,
+            self.fixed
+        )
+    }
+}
+
 /// Onboard profiles (0x8100).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OnboardSnapshot {
@@ -108,6 +140,9 @@ pub struct OnboardSnapshot {
     pub profiles: Vec<ParsedProfile>,
     /// Raw sector bytes as lowercase hex, keyed `0x0000`, `0x0001`, ...
     pub sectors: BTreeMap<String, String>,
+    /// Sectors whose first read had a bad CRC (see [`SectorCrcEvent`]). Empty
+    /// on a clean read.
+    pub crc_events: Vec<SectorCrcEvent>,
 }
 
 /// Requests and time spent in one step.
@@ -188,6 +223,15 @@ fn soft_read<L: HidLink>(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// `(stored, computed)` CRC of a sector read when they differ. ROM sectors
+/// (0x0101 and up) store CRC 0 and have no CRC to check.
+fn crc_mismatch(sector: u16, bytes: &[u8]) -> Option<(u16, u16)> {
+    let stored = crc::sector_crc_stored(bytes)?;
+    let computed = crc::sector_crc_computed(bytes)?;
+    let rom_without_crc = sector >= 0x0101 && stored == 0;
+    (stored != computed && !rom_without_crc).then_some((stored, computed))
 }
 
 fn read_sector<L: HidLink>(
@@ -321,12 +365,57 @@ pub fn read_snapshot<L: HidLink>(session: &mut HidppSession<L>) -> Result<Snapsh
         return Err(PolicyError::SectorNotAllowed { sector }.into());
     }
 
-    let sector_data = step(session, &mut steps, "onboard_sectors", |s| {
+    let check_crc = info.profile_format == onboard::SUPPORTED_PROFILE_FORMAT;
+    let (sector_data, crc_events) = step(session, &mut steps, "onboard_sectors", |s| {
         let mut data = Vec::with_capacity(plan.len());
+        let mut events = Vec::new();
+        // Enabled sectors from the directory, known only when its CRC is good.
+        let mut enabled: Option<Vec<u16>> = None;
         for &sector in &plan {
-            data.push((sector, read_sector(s, sector, info.sector_size)?));
+            let mut bytes = read_sector(s, sector, info.sector_size)?;
+            if check_crc && let Some((stored, computed)) = crc_mismatch(sector, &bytes) {
+                let mut event = SectorCrcEvent {
+                    sector: sector_key(sector),
+                    stored_crc: stored,
+                    computed_crc: computed,
+                    first_bytes_hex: hex(&bytes[..bytes.len().min(16)]),
+                    retried: false,
+                    fixed: false,
+                };
+                // A blank sector is no bad read, and a disabled user sector
+                // (directory CRC good) is not worth another 16 requests.
+                let blank = bytes.iter().all(|b| *b == 0xFF);
+                let skipped = enabled
+                    .as_ref()
+                    .is_some_and(|e| sector != onboard::DIRECTORY_SECTOR && !e.contains(&sector));
+                if !blank {
+                    if !skipped {
+                        event.retried = true;
+                        match read_sector(s, sector, info.sector_size) {
+                            Ok(again) => {
+                                event.fixed = crc_mismatch(sector, &again).is_none();
+                                bytes = again;
+                            }
+                            // The retry got no usable answer: keep the first
+                            // bytes, the profile stays unavailable. A lost
+                            // link or a policy error still fails the read.
+                            Err(ReadError::Session(
+                                SessionError::Device { .. } | SessionError::Timeout,
+                            )) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    events.push(event);
+                }
+            }
+            if sector == onboard::DIRECTORY_SECTOR
+                && (!check_crc || crc_mismatch(sector, &bytes).is_none())
+            {
+                enabled = Directory::parse(&bytes).ok().map(|d| d.enabled_sectors());
+            }
+            data.push((sector, bytes));
         }
-        Ok(data)
+        Ok((data, events))
     })?;
 
     let directory = Directory::parse(
@@ -351,12 +440,25 @@ pub fn read_snapshot<L: HidLink>(session: &mut HidppSession<L>) -> Result<Snapsh
             .iter()
             .filter(|(sector, _)| *sector != onboard::DIRECTORY_SECTOR)
             .map(|(sector, bytes)| {
-                let parsed = ProfileSector::parse(bytes, &info);
+                let rom = *sector >= 0x0101;
+                // A profile whose CRC does not match is never used: no levels
+                // reach the UI or a write. ROM sectors store CRC 0 (no CRC).
+                let (profile, error) = match ProfileSector::parse(bytes, &info) {
+                    Ok(p) if p.crc_ok || (rom && p.stored_crc == 0) => (Some(p), None),
+                    Ok(p) => (
+                        None,
+                        Some(format!(
+                            "sector CRC mismatch: stored {:#06x}, computed {:#06x}",
+                            p.stored_crc, p.computed_crc
+                        )),
+                    ),
+                    Err(e) => (None, Some(e.to_string())),
+                };
                 ParsedProfile {
                     sector: sector_key(*sector),
-                    rom: *sector >= 0x0101,
-                    error: parsed.as_ref().err().map(ToString::to_string),
-                    profile: parsed.ok(),
+                    rom,
+                    profile,
+                    error,
                 }
             })
             .collect()
@@ -382,6 +484,7 @@ pub fn read_snapshot<L: HidLink>(session: &mut HidppSession<L>) -> Result<Snapsh
             profiles_skipped,
             profiles,
             sectors,
+            crc_events,
         },
         total_requests: steps.iter().map(|s| s.requests).sum(),
         steps,

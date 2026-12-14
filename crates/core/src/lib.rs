@@ -131,6 +131,10 @@ pub struct BatteryInfo {
     pub external_power: bool,
 }
 
+/// App-wide ceiling for any DPI MyHUB sends to a mouse or stores in a profile,
+/// whatever the device's own list allows. App policy, not protocol.
+pub const MYHUB_DPI_MAX: u16 = 8000;
+
 /// Sensor resolution range and the current value, all in DPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

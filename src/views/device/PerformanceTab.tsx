@@ -1,4 +1,4 @@
-import { CheckCircle, Lock, WarningCircle } from "@phosphor-icons/react";
+import { CheckCircle, Info, Lock, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useT } from "../../i18n/useT";
 import { cx } from "../../lib/cx";
@@ -73,7 +73,14 @@ export function PerformanceTab({ detail, onDetail, onOpenSettings }: Performance
         <FlashProfileEditor key={`${detail.id}-${flashProfile.number}`} detail={detail} profile={flashProfile} onDetail={onDetail} />
       ) : !host && detail.onboard ? (
         <>
-          <FlashUnavailableNote detail={detail} />
+          {detail.onboard.activeProfile !== null && !profile ? (
+            <p className="flex items-start gap-2 text-sm text-text-muted">
+              <Info size={16} weight="regular" aria-hidden="true" className="mt-px shrink-0" />
+              <span className="min-w-0">{t("perf.profileUnreadable")}</span>
+            </p>
+          ) : (
+            <FlashUnavailableNote detail={detail} />
+          )}
           <ReadOnlyValues detail={detail} />
         </>
       ) : (

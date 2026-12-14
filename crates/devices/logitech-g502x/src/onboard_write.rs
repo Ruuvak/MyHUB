@@ -37,6 +37,7 @@ use hidpp::onboard::{self, OnboardInfo, SectorAssembler};
 use hidpp::onboard_write::{self as w, PatchedImages, ProfilePatch, SECTOR_LEN, SectorImage};
 use hidpp::policy::WRITE_SECTOR_ALLOWLIST;
 use hidpp::{FeatureId, ParseError, crc};
+use myhub_core::MYHUB_DPI_MAX;
 use myhub_transport::{HidLink, HidppSession, SessionError, WriteLog, link_lost};
 use std::fmt;
 use thiserror::Error;
@@ -152,6 +153,9 @@ pub enum SectorWriteError {
     Patch(#[from] w::WriteError),
     #[error("image refused, nothing was written: {0}")]
     ImageInvalid(String),
+    /// A new DPI level is above the app-wide cap. Nothing was sent.
+    #[error("DPI level {0} is above the app limit {MYHUB_DPI_MAX}; nothing was sent")]
+    DpiAboveCap(u16),
     #[error("write sequence failed: {cause}; restore: {}", .detail.restore)]
     WriteFailed {
         cause: SessionError,
@@ -170,6 +174,19 @@ pub enum SectorWriteError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Session(#[from] SessionError),
+}
+
+/// Refuses a patch that sets a DPI level above `MYHUB_DPI_MAX`, before any frame.
+fn check_dpi_cap(patch: &ProfilePatch) -> Result<(), SectorWriteError> {
+    match patch
+        .dpi_levels
+        .iter()
+        .flatten()
+        .find(|d| **d > MYHUB_DPI_MAX)
+    {
+        Some(d) => Err(SectorWriteError::DpiAboveCap(*d)),
+        None => Ok(()),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -449,6 +466,7 @@ pub fn write_profile_sector<L: HidLink>(
     backup: &mut BackupFn<'_>,
     force_identical: bool,
 ) -> Result<WriteReport, SectorWriteError> {
+    check_dpi_cap(patch)?;
     // The write allowlist also holds the directory; a profile image never goes
     // there.
     if !w::PROFILE_SECTORS.contains(&sector) {
@@ -683,6 +701,7 @@ pub fn save_active_profile<L: HidLink>(
     patch: &ProfilePatch,
     backup: &mut BackupFn<'_>,
 ) -> Result<SaveReport, SaveError> {
+    check_dpi_cap(patch).map_err(SaveError::Write)?;
     if crate::write::onboard_mode(session)? != Some(myhub_core::OnboardMode::Onboard) {
         return Err(SaveError::NotOnboardMode);
     }

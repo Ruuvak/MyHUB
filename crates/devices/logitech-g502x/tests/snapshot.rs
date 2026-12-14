@@ -230,3 +230,115 @@ fn snapshot_records_whether_short_reports_were_visible() {
     let value = serde_json::to_value(&snap).unwrap();
     assert_eq!(value["short_reports_available"], false);
 }
+
+// --------------------------------------------------- sector CRC retry and refusal
+
+/// The logged ReadData request for `sector` at `offset`, as sent on the wire.
+fn read_data_tx(sector: u16, offset: u16) -> Vec<u8> {
+    let params = hidpp::onboard::read_data_params(sector, offset);
+    logged_pairs()
+        .into_iter()
+        .map(|(tx, _)| tx)
+        .find(|tx| {
+            tx[2] == IDX_ONBOARD
+                && tx[3] >> 4 == hidpp::onboard::FN_READ_DATA
+                && tx[4..20] == params
+        })
+        .expect("logged ReadData request")
+}
+
+/// Queues `count` replies for the first chunk of `sector` that carry one flipped
+/// byte (inside the DPI levels, byte 3 of the sector); later sends of the same
+/// request get the logged reply again.
+fn corrupt_first_chunk(handle: &Handle, sector: u16, count: usize) {
+    let tx = read_data_tx(sector, 0);
+    let mut good = handle.borrow().responses[&tx].clone();
+    good[0][4 + 3] ^= 0x40;
+    let mut state = handle.borrow_mut();
+    state.once.entry(tx).or_default().extend(vec![good; count]);
+}
+
+#[test]
+fn a_flipped_byte_is_fixed_by_one_re_read_of_that_sector() {
+    let (mut session, handle) = fixture_session();
+    corrupt_first_chunk(&handle, 2, 1);
+    let snap = read_snapshot(&mut session).expect("snapshot");
+    let ob = &snap.onboard;
+    // One extra sector read: 16 chunks.
+    assert_eq!(snap.total_requests, 167 + 16);
+    assert_eq!(ob.crc_events.len(), 1);
+    let event = &ob.crc_events[0];
+    assert_eq!(event.sector, "0x0002");
+    assert!(event.retried && event.fixed);
+    assert_ne!(event.stored_crc, event.computed_crc);
+    assert_eq!(event.first_bytes_hex.len(), 32);
+    let p = ob.profiles.iter().find(|p| p.sector == "0x0002").unwrap();
+    assert_eq!(p.error, None);
+    let profile = p.profile.as_ref().expect("valid profile after the retry");
+    assert!(profile.crc_ok);
+    assert!(profile.dpi_levels.iter().all(|d| *d != 0));
+    let fixture = fixture();
+    assert_eq!(
+        hex(&ob.sectors["0x0002"]),
+        hex(fixture["sectors"]["0x0002"].as_str().unwrap())
+    );
+}
+
+#[test]
+fn a_sector_that_stays_corrupt_has_no_profile_and_a_crc_error() {
+    let (mut session, handle) = fixture_session();
+    corrupt_first_chunk(&handle, 2, 2);
+    let snap = read_snapshot(&mut session).expect("snapshot");
+    let ob = &snap.onboard;
+    assert_eq!(snap.total_requests, 167 + 16);
+    let event = &ob.crc_events[0];
+    assert!(event.retried && !event.fixed);
+    let p = ob.profiles.iter().find(|p| p.sector == "0x0002").unwrap();
+    assert!(p.profile.is_none());
+    let error = p.error.as_deref().expect("crc error");
+    assert!(
+        error.contains("stored") && error.contains("computed"),
+        "{error}"
+    );
+    // The raw bytes stay in `sectors`; the other profiles are untouched.
+    assert!(ob.sectors.contains_key("0x0002"));
+    assert!(ob.profiles.iter().filter(|p| p.profile.is_some()).count() == 6);
+
+    // No level of that profile reaches the UI model.
+    let detail = logitech_g502x::to_detail(&snap, true, 0);
+    let ids: Vec<&str> = detail
+        .onboard
+        .as_ref()
+        .unwrap()
+        .profiles
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert!(!ids.contains(&"user-2"));
+    assert!(ids.contains(&"user-1"));
+}
+
+#[test]
+fn a_retry_that_times_out_keeps_the_snapshot_and_the_profile_unavailable() {
+    let (mut session, handle) = fixture_session();
+    corrupt_first_chunk(&handle, 2, 1);
+    // The retry's first request gets no reply at all.
+    let tx = read_data_tx(2, 0);
+    handle
+        .borrow_mut()
+        .once
+        .get_mut(&tx)
+        .unwrap()
+        .push_back(Vec::new());
+    let snap = read_snapshot(&mut session).expect("the snapshot survives a failed retry");
+    let event = &snap.onboard.crc_events[0];
+    assert!(event.retried && !event.fixed);
+    let p = snap
+        .onboard
+        .profiles
+        .iter()
+        .find(|p| p.sector == "0x0002")
+        .unwrap();
+    assert!(p.profile.is_none() && p.error.is_some());
+    assert!(snap.onboard.sectors.contains_key("0x0002"));
+}

@@ -143,6 +143,7 @@ export const en = {
   "perf.stageDefault": "Default",
   "perf.stageShift": "Shift",
   "perf.stagesNone": "No active profile to read the stages from.",
+  "perf.profileUnreadable": "Could not read the profile from the mouse. Refresh the reading.",
   "perf.rate": "Report rate",
   "perf.apply": "Apply",
   "perf.dpiSlider": "DPI slider",

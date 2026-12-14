@@ -364,6 +364,23 @@ fn patch_refusal_sends_no_write_frame() {
 }
 
 #[test]
+fn a_dpi_level_above_the_app_cap_is_refused_before_any_frame() {
+    // 25600 is in the device's own list; 8000 is the app cap.
+    let (mut s, h) = session();
+    let before = s.request_count();
+    let mut backup = |_: u16, _: &[u8; 255]| Ok(());
+    let patch = ProfilePatch {
+        dpi_levels: Some([400, 800, 1200, 1600, 25_600]),
+        ..Default::default()
+    };
+    let err = write_profile_sector(&mut s, 3, &patch, ProfileSource::Same, &mut backup, false)
+        .unwrap_err();
+    assert_eq!(err, SectorWriteError::DpiAboveCap(25_600));
+    assert_eq!(s.request_count(), before);
+    assert!(write_frames(&h).is_empty());
+}
+
+#[test]
 fn fn7_error_still_sends_fn8_and_restores_a_partly_written_sector() {
     let (mut s, h) = session();
     let original = sector(&h, 3);
