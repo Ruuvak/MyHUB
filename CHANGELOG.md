@@ -2,7 +2,7 @@
 
 All notable changes to MyHUB are listed here, newest first. The format follows Keep a Changelog and the versions follow SemVer.
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 ### Added
 

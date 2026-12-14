@@ -7,7 +7,7 @@ MyHUB is a lightweight peripheral manager for Windows and Linux that runs in the
 
 ## Status
 
-Version 0.1.1, under active development. Windows is the tested platform. The Linux build for Kubuntu (KDE Plasma) is in progress: the Sony earbuds were read on Kubuntu from a CI AppImage, and the mouse and keyboard still need a first run there. Updates come from the built-in updater.
+Version 0.2.0, under active development. Windows is the tested platform. The Linux build for Kubuntu (KDE Plasma) is in progress: the Sony earbuds were read on Kubuntu from a CI AppImage, and the mouse and keyboard still need a first run there. Updates come from the built-in updater.
 
 ## What works on the G502 X LIGHTSPEED
 
