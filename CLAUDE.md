@@ -5,7 +5,7 @@
 
 This session is the orchestrator. Four project subagents in `.claude/agents` carry the heavy context; the orchestrator's job is to keep its own context small, because that is where the token savings come from. Shared brief: `.claude/crew/BRIEF.md`, read once per session.
 
-Roster: scoper (haiku, read-only facts), researcher (haiku, external docs), implementer (sonnet, edits and tests), reviewer (opus, risky changes only).
+Roster: scoper (sonnet, read-only facts), researcher (sonnet, external docs), implementer (sonnet, edits and tests), reviewer (opus, risky changes only).
 
 - Unfamiliar code, or more than three files not yet read: send the scoper first. Spot-check two file paths from its brief before planning on it.
 - Library, API or framework question: send the researcher. Do not fetch web pages in this session.

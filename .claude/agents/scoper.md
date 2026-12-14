@@ -1,7 +1,7 @@
 ---
 name: scoper
 description: Use proactively at the start of any non-trivial coding task when the relevant code is unfamiliar or more than 3 unread files are involved. Gathers goal, acceptance criteria, relevant code with file paths, scope boundaries, validation commands and risks before planning. Read-only. Skip only when the orchestrator already has the files in context.
-model: haiku
+model: sonnet
 effort: medium
 tools: Read, Grep, Glob, Bash
 permissionMode: plan

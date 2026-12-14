@@ -1,7 +1,7 @@
 ---
 name: researcher
 description: Use proactively whenever a task needs facts from outside the repository, such as library or framework behaviour, API contracts, version differences, error messages, configuration options, or best practice for a tool. Returns a sourced brief. The orchestrator never fetches web pages itself; it delegates here.
-model: haiku
+model: sonnet
 effort: medium
 tools: WebFetch, WebSearch, Read, Grep, Glob
 maxTurns: 15
