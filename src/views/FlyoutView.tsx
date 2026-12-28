@@ -15,9 +15,10 @@ import { cx } from "../lib/cx";
 import { activeUserProfile, batteryOf, isOnPower, levelKey } from "../lib/device";
 import { ChargingLabel } from "../components/device/ChargingLabel";
 import { setPendingTab, type DeviceTab } from "../lib/deepLink";
+import { cameraStatusKey } from "../lib/camera";
 import { hideFlyout, openMainWindow, setNcAsm } from "../lib/ipc";
 import type { DeviceDetail, DeviceSummary } from "../lib/types";
-import { EmptyState, IconButton, LogoSymbol, ReadOnlyBadge, Skeleton } from "../ui";
+import { Badge, EmptyState, IconButton, LogoSymbol, ReadOnlyBadge, Skeleton } from "../ui";
 import { DpiIcon, ReportRateIcon } from "../ui/icons";
 import { TransportIcon } from "../components/device/TransportIcon";
 import { cellChargingKey, lowestBud } from "../lib/headset";
@@ -83,7 +84,9 @@ export function FlyoutView() {
                 {t("flyout.noData")}
               </div>
             ) : (
-              detail.headset ? (
+              detail.camera ? (
+                <CameraFlyoutBody detail={detail} />
+              ) : detail.headset ? (
                 <HeadsetFlyoutBody detail={detail} summary={selected} onDetail={applyDetail} />
               ) : detail.keyboard ? (
                 <KeyboardFlyoutBody detail={detail} onDetail={applyDetail} />
@@ -93,7 +96,7 @@ export function FlyoutView() {
             )}
           </>
         )}
-        <FlyoutFooter updatedAtMs={detail?.updatedAtMs} host={detail?.onboard?.mode === "host"} />
+        <FlyoutFooter updatedAtMs={detail?.updatedAtMs} host={detail?.onboard?.mode === "host"} camera={detail?.camera ? { readOnly: detail.readOnly } : null} />
       </div>
     </div>
   );
@@ -144,7 +147,7 @@ function FlyoutHeader({
   );
 }
 
-/** Pill row, one pill per device: kind icon plus battery percent (the name for a device without a battery), or "asleep" while disconnected. */
+/** Pill row, one pill per device: kind icon plus battery percent (the name for a device without a battery), or "asleep" ("disconnected" for a camera) while disconnected. */
 function DeviceSwitcher({
   devices,
   selectedId,
@@ -179,7 +182,7 @@ function DeviceSwitcher({
               <DeviceIcon kind={device.kind} size={16} />
             </span>
             {!connected ? (
-              <span>{t("device.asleep")}</span>
+              <span>{device.kind === "camera" ? t("device.connection.disconnected") : t("device.asleep")}</span>
             ) : device.batteryPercent !== null ? (
               <span className="font-mono tabular-nums">{device.batteryPercent}%</span>
             ) : (
@@ -302,6 +305,34 @@ function FlyoutBody({
         </div>
       </div>
     </>
+  );
+}
+
+/** Camera card: name, connection state and firmware. */
+function CameraFlyoutBody({ detail }: { detail: DeviceDetail }) {
+  const t = useT();
+  const connected = detail.connection === "connected";
+  const camera = detail.camera;
+  const status = cameraStatusKey(camera?.status ?? null);
+
+  return (
+    <div className="px-4 pb-3">
+      <div className="relative flex justify-center">
+        <DeviceIllustration illustration={detail.illustration} kind={detail.kind} size={150} dimmed={!connected} asleep={!connected} />
+      </div>
+      <div className="flex flex-col items-center gap-2 text-center">
+        <h1 className="max-w-full truncate text-lg font-semibold text-text">{detail.name}</h1>
+        <Badge tone={connected ? "accent" : "neutral"}>
+          {connected ? t("device.connection.connected") : t("device.connection.disconnected")}
+        </Badge>
+        {camera?.firmware ? (
+          <p className="text-sm text-text-muted">
+            {t("camera.firmware")} <span className="font-mono tabular-nums text-text">{camera.firmware}</span>
+          </p>
+        ) : null}
+        {status ? <ReadOnlyNote icon="info" text={t(status)} /> : null}
+      </div>
+    </div>
   );
 }
 
@@ -505,19 +536,25 @@ function Tile({
   );
 }
 
-function FlyoutFooter({ updatedAtMs, host }: { updatedAtMs: number | undefined; host: boolean }) {
+function FlyoutFooter({ updatedAtMs, host, camera }: { updatedAtMs: number | undefined; host: boolean; camera: { readOnly: boolean } | null }) {
   const t = useT();
   const ago = useUpdatedAgo(updatedAtMs);
   const { settings } = useSettings();
-  const temporary = settings?.allowDeviceWrites ?? false;
+  const temporary = !camera && (settings?.allowDeviceWrites ?? false);
+  // A writable camera has no note: what it says for the mouse is not true for it.
+  const silent = camera !== null && !camera.readOnly;
   return (
     <footer
       className="mt-auto flex items-center justify-between gap-3 border-t border-border px-4 py-1.5 text-xs text-text-muted"
-      title={temporary ? (host ? t("note.temporary") : t("note.flash")) : t("note.readOnly")}
+      title={silent ? undefined : temporary ? (host ? t("note.temporary") : t("note.flash")) : t("note.readOnly")}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        {temporary ? <Info size={14} weight="regular" aria-hidden="true" className="shrink-0" /> : <ReadOnlyBadge size={14} />}
-        <span className="truncate">{temporary ? (host ? t("tile.temporary") : t("tile.flash")) : t("tile.readOnly")}</span>
+        {silent ? null : (
+          <>
+            {temporary ? <Info size={14} weight="regular" aria-hidden="true" className="shrink-0" /> : <ReadOnlyBadge size={14} />}
+            <span className="truncate">{temporary ? (host ? t("tile.temporary") : t("tile.flash")) : t("tile.readOnly")}</span>
+          </>
+        )}
       </span>
       {ago ? <span className="shrink-0 truncate text-text-faint">{ago}</span> : null}
     </footer>

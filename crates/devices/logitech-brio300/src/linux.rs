@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use uvc_proto::parse_configuration;
 
 use crate::{
-    CheckedXuRequest, ControlReading, Descriptors, DeviceNode, PRODUCT_ID, ProbeError,
-    RawDescriptors, VENDOR_ID, XuNode, XuPolicy, XuQuery,
+    CheckedControlWrite, CheckedXuRequest, ControlReading, Descriptors, DeviceNode, PRODUCT_ID,
+    ProbeError, RawDescriptors, VENDOR_ID, XuNode, XuPolicy, XuQuery,
 };
 
 const SYSFS_USB: &str = "/sys/bus/usb/devices";
@@ -305,4 +305,10 @@ pub fn read_privacy() -> Result<Option<bool>, ProbeError> {
         return Err(os_error("reading the privacy state", error));
     }
     Ok(Some(control.value != 0))
+}
+
+pub fn write_control(_write: &CheckedControlWrite) -> Result<ControlReading, ProbeError> {
+    Err(ProbeError::Unsupported(
+        "writing controls is not implemented yet on Linux (V4L2 comes later)",
+    ))
 }

@@ -6,6 +6,15 @@
       "runtimeExecutable": "C:\\Users\\creva\\.bun\\bin\\bun.exe",
       "runtimeArgs": ["run", "dev"],
       "port": 1420
+    },
+    {
+      "name": "tauri-dev",
+      "runtimeExecutable": "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+      "runtimeArgs": [
+        "-c",
+        "export PATH=\"$HOME/.cargo/bin:$HOME/.bun/bin:/d/!KodowankoAI/.node24/node_modules/node/bin:/usr/bin:$PATH\"; bun run tauri dev"
+      ],
+      "port": 1420
     }
   ]
 }

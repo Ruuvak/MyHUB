@@ -86,7 +86,7 @@ export function SettingsView() {
 
           <Panel title={t("settings.modules")}>
             <div className="divide-y divide-border px-4">
-              {(["logitech", "sony", "keychron"] as const).map((key) => (
+              {(["logitech", "sony", "keychron", "camera"] as const).map((key) => (
                 <SwitchRow
                   key={key}
                   label={t(`settings.modules.${key}`)}

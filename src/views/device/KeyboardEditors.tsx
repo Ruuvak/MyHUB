@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { SliderRow } from "../../components/device/SliderRow";
 import { useT } from "../../i18n/useT";
 import { setKeyboardLighting, setKeyboardTravel, type KeyboardLightingArgs } from "../../lib/ipc";
 import { brightnessPercent, effectKey, formatMm, hsvSwatch, profileDisplayName } from "../../lib/keyboard";
@@ -29,51 +30,6 @@ function travelOf(profile: HeProfileView): TravelDraft {
 function sameTravel(a: TravelDraft, b: TravelDraft): boolean {
   if (a.mode !== b.mode || a.actuation !== b.actuation) return false;
   return a.mode === "static" || (a.press === b.press && a.release === b.release);
-}
-
-/** The slider row shared by both editors: label, range input and the value on the right. */
-function SliderRow({
-  label,
-  value,
-  min,
-  max,
-  step = 1,
-  display,
-  disabled,
-  onChange,
-  strip,
-}: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  display: string;
-  disabled: boolean;
-  onChange: (value: number) => void;
-  /** A CSS gradient shown as a thin strip under the slider (hue and saturation). */
-  strip?: string;
-}) {
-  return (
-    <label className="flex flex-col gap-1 text-sm text-text-muted">
-      <span className="flex items-center gap-3">
-        <span className="shrink-0">{label}</span>
-        <span className="ml-auto font-mono tabular-nums text-text">{display}</span>
-      </span>
-      <input
-        type="range"
-        aria-label={label}
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        disabled={disabled}
-        onChange={(event) => onChange(Number(event.currentTarget.value))}
-        className="h-5 w-full accent-accent disabled:opacity-50"
-      />
-      {strip ? <span aria-hidden="true" className="h-1.5 w-full rounded-pill border border-border" style={{ background: strip }} /> : null}
-    </label>
-  );
 }
 
 function SaveBar({ dirty, write, onSave, onReset }: { dirty: boolean; write: Write; onSave: () => void; onReset: () => void }) {

@@ -22,6 +22,15 @@ export interface ModuleSettings {
   logitech: boolean;
   sony: boolean;
   keychron: boolean;
+  camera: boolean;
+}
+
+/** What the user chose for one webcam control. */
+export interface CameraSetting {
+  auto: boolean;
+  /** null when the user only ever chose auto. */
+  value: number | null;
+  unit: "raw" | "log2Seconds" | "hundredMicroseconds";
 }
 
 /** Last values the user applied to a device, stored on the PC. */
@@ -30,9 +39,11 @@ export interface DevicePrefs {
   reportRateHz: number | null;
   /** Last mode the user chose. */
   mode: "onboard" | "host";
+  /** Webcam settings by control id; missing for other devices. */
+  camera?: Record<string, CameraSetting>;
 }
 
-export type DeviceKind = "mouse" | "keyboard" | "headset" | "gamepad";
+export type DeviceKind = "mouse" | "keyboard" | "headset" | "gamepad" | "camera";
 
 export interface DeviceSummary {
   id: string;
@@ -291,6 +302,33 @@ export interface KeyboardView {
   receiverFirmware: string | null;
 }
 
+export interface CameraControl {
+  /** Stable name, e.g. "whiteBalanceTemperature". */
+  id: string;
+  supported: boolean;
+  min: number;
+  max: number;
+  step: number;
+  default: number;
+  /** null when the value could not be read. */
+  current: number | null;
+  unit: "raw" | "log2Seconds" | "hundredMicroseconds";
+  canAuto: boolean;
+  canManual: boolean;
+  /** Current mode; null when it could not be read. */
+  auto: boolean | null;
+  writable: boolean;
+}
+
+/** Webcam data (Logitech Brio 300). */
+export interface CameraView {
+  controls: CameraControl[];
+  firmware: string | null;
+  /** The 4 firmware bytes as hex. */
+  firmwareRaw: string | null;
+  status: "multipleCameras" | "controlsUnavailable" | "readFailed" | null;
+}
+
 export interface DeviceDetail extends DeviceSummary {
   vendor: string;
   transport: string;
@@ -308,6 +346,8 @@ export interface DeviceDetail extends DeviceSummary {
   headset: HeadsetView | null;
   /** Set for keyboards, null for the other devices. */
   keyboard: KeyboardView | null;
+  /** Set for cameras; null (or missing in fixtures) for the other devices. */
+  camera?: CameraView | null;
 }
 
 /** A module whose device was found but could not be opened for lack of permission (Linux). */

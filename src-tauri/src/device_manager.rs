@@ -31,13 +31,15 @@ use hidpp::battery::{self, BatteryStatus};
 use hidpp::onboard_write::ProfilePatch;
 use hidpp::report_rate;
 use hidpp::{FeatureId, Message};
+use logitech_brio300::WriteRequest;
 use logitech_g502x::{
     DEVICE_ID, DEVICE_INDEX, FailureDetail, ReadError, ReadbackCheck, RestoreStatus, SaveError,
     SectorWriteError, Snapshot, WriteError, onboard_mode, parse_battery_status, read_snapshot,
     save_active_profile, set_dpi, set_onboard_mode, set_report_rate, to_detail,
 };
 use myhub_core::{
-    CellCharging, Connection, DeviceDetail, DevicePrefs, DeviceSummary, MYHUB_DPI_MAX, OnboardMode,
+    CameraStatus, CellCharging, Connection, DeviceDetail, DevicePrefs, DeviceSummary,
+    MYHUB_DPI_MAX, OnboardMode,
 };
 use myhub_transport::{
     ErrorFamily, HidApi, HidLink, HidapiLink, HidapiSession, HidppSession, SessionError,
@@ -48,6 +50,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::access;
 use crate::backup;
+use crate::brio::{BrioWorker, CameraCommand};
 use crate::hotplug;
 use crate::keychron::{KeyboardWrite, KeychronCommand, KeychronWorker, TravelModeArg};
 use crate::settings::{self, Language, Settings, SettingsState};
@@ -91,6 +94,11 @@ pub const SAVE_WAIT: Duration = Duration::from_secs(30);
 const SAVE_MIN_REMAINING: Duration = Duration::from_secs(15);
 /// How long shutdown waits for a flash write in flight.
 const FLASH_SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
+/// How long shutdown waits for a camera write in flight (one UVC set and its read-back).
+const CAMERA_WRITE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+/// How long `reset_camera_controls` waits for the camera worker (one write per control,
+/// with the pause between writes).
+pub const CAMERA_RESET_WAIT: Duration = Duration::from_secs(30);
 /// How long before the caller's timeout the worker stops starting writes.
 pub(crate) const WRITE_DEADLINE_MARGIN: Duration = Duration::from_secs(2);
 /// Reply timeout of the return to onboard mode while the app shuts down.
@@ -100,7 +108,7 @@ const SHUTDOWN_REPLY_TIMEOUT: Duration = Duration::from_millis(700);
 /// again.
 const RESTORE_GAP: Duration = Duration::from_secs(20);
 /// Least time between two writes to one device.
-const WRITE_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const WRITE_INTERVAL: Duration = Duration::from_millis(250);
 /// How long shutdown waits for the worker before giving up.
 /// Worst case: a request in flight (1.5 s) plus the return to onboard mode
 /// (rate-limit wait 250 ms, three requests with the 700 ms shutdown timeout each:
@@ -109,6 +117,8 @@ const WRITE_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// How long shutdown waits for the headset worker.
 const SONY_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+/// How long shutdown waits for the camera worker (a read in progress is not interrupted).
+const CAMERA_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// How long shutdown waits for the keyboard worker (it sees the flag within one 200 ms listen).
 const KEYCHRON_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// Pause before the one retry of a failed spy stop, and between later attempts
@@ -125,12 +135,14 @@ pub(crate) enum Slot {
     Sony,
     /// The keyboard worker ("keychron-worker").
     Keychron,
+    /// The webcam worker ("brio-worker").
+    Camera,
 }
 
 impl Slot {
-    /// Every known device in list order (the G502, the headset, the keyboard). A new
+    /// Every known device in list order (the G502, the headset, the keyboard, the camera). A new
     /// device is added here, in `id`, `index` and `status_line`.
-    pub(crate) const ALL: [Slot; 3] = [Slot::Logitech, Slot::Sony, Slot::Keychron];
+    pub(crate) const ALL: [Slot; 4] = [Slot::Logitech, Slot::Sony, Slot::Keychron, Slot::Camera];
 
     /// The device id this slot publishes.
     pub(crate) const fn id(self) -> &'static str {
@@ -138,6 +150,7 @@ impl Slot {
             Slot::Logitech => DEVICE_ID,
             Slot::Sony => sony_wf_c710n::DEVICE_ID,
             Slot::Keychron => keychron_k2he::DEVICE_ID,
+            Slot::Camera => logitech_brio300::DEVICE_ID,
         }
     }
 
@@ -146,6 +159,7 @@ impl Slot {
             Slot::Logitech => 0,
             Slot::Sony => 1,
             Slot::Keychron => 2,
+            Slot::Camera => 3,
         }
     }
 
@@ -160,6 +174,7 @@ impl Slot {
             Slot::Logitech => status_text(Some(detail), language),
             Slot::Sony => headset_status_text(Some(detail), language),
             Slot::Keychron => keyboard_status_text(Some(detail), language),
+            Slot::Camera => camera_status_text(Some(detail), language),
         }
     }
 }
@@ -215,6 +230,7 @@ struct Router {
     logitech: Sender<Command>,
     sony: Sender<SonyCommand>,
     keychron: Sender<KeychronCommand>,
+    camera: Sender<CameraCommand>,
 }
 
 impl Router {
@@ -227,6 +243,7 @@ impl Router {
                 .keychron
                 .send(KeychronCommand::Refresh { reply })
                 .is_ok(),
+            Slot::Camera => self.camera.send(CameraCommand::Refresh { reply }).is_ok(),
             Slot::Logitech => self
                 .logitech
                 .send(Command::Refresh {
@@ -239,7 +256,7 @@ impl Router {
     }
 
     /// The G502 inbox for a mouse command, or the `notSupported` answer when the
-    /// id is the headset's or unknown.
+    /// id is another device's or unknown.
     fn mouse_inbox<T>(&self, id: &str) -> Result<&Sender<Command>, Receiver<Result<T, String>>> {
         match route_of(id) {
             Some(Slot::Logitech) => Ok(&self.logitech),
@@ -348,6 +365,50 @@ impl Router {
             .map(|()| answer)
     }
 
+    /// A camera command: only the camera id reaches the camera worker, every other id
+    /// answers `notSupported`. `command` gets the caller's deadline and the reply end.
+    fn camera(
+        &self,
+        id: &str,
+        wait: Duration,
+        command: impl FnOnce(
+            Instant,
+            Sender<Result<DeviceDetail, String>>,
+        ) -> Result<CameraCommand, String>,
+    ) -> Option<Receiver<Result<DeviceDetail, String>>> {
+        if route_of(id) != Some(Slot::Camera) {
+            return Some(refused_reply("notSupported"));
+        }
+        let (reply, answer) = mpsc::channel();
+        let deadline = Instant::now() + wait.saturating_sub(WRITE_DEADLINE_MARGIN);
+        match command(deadline, reply) {
+            Ok(command) => self.camera.send(command).ok().map(|()| answer),
+            Err(code) => Some(refused_reply(&code)),
+        }
+    }
+
+    fn camera_control(
+        &self,
+        id: &str,
+        control: String,
+        request: Result<WriteRequest, String>,
+    ) -> Option<Receiver<Result<DeviceDetail, String>>> {
+        self.camera(id, WRITE_WAIT, |deadline, reply| {
+            Ok(CameraCommand::Set {
+                control,
+                request: request?,
+                deadline,
+                reply,
+            })
+        })
+    }
+
+    fn camera_reset(&self, id: &str) -> Option<Receiver<Result<DeviceDetail, String>>> {
+        self.camera(id, CAMERA_RESET_WAIT, |deadline, reply| {
+            Ok(CameraCommand::Reset { deadline, reply })
+        })
+    }
+
     fn keyboard_profile(
         &self,
         id: &str,
@@ -361,6 +422,7 @@ impl Router {
         let _ = self.logitech.send(Command::SettingsChanged);
         let _ = self.sony.send(SonyCommand::SettingsChanged);
         let _ = self.keychron.send(KeychronCommand::SettingsChanged);
+        let _ = self.camera.send(CameraCommand::SettingsChanged);
     }
 
     /// Wakes every worker (shutdown).
@@ -368,21 +430,24 @@ impl Router {
         let _ = self.logitech.send(Command::Wake);
         let _ = self.sony.send(SonyCommand::Wake);
         let _ = self.keychron.send(KeychronCommand::Wake);
+        let _ = self.camera.send(CameraCommand::Wake);
     }
 }
 
-/// Wakes the two workers that scan for their device (the G502 and the keyboard), e.g. on a
-/// HID arrival. A wake ends their idle pause at once and costs nothing else.
+/// Wakes the workers that scan for their device (the G502, the keyboard and the camera),
+/// e.g. on a HID or video device arrival. A wake ends their idle pause at once and costs nothing else.
 #[derive(Clone)]
 pub struct ScanWaker {
     logitech: Sender<Command>,
     keychron: Sender<KeychronCommand>,
+    camera: Sender<CameraCommand>,
 }
 
 impl ScanWaker {
     pub fn wake(&self) {
         let _ = self.logitech.send(Command::Wake);
         let _ = self.keychron.send(KeychronCommand::Wake);
+        let _ = self.camera.send(CameraCommand::Wake);
     }
 }
 
@@ -475,12 +540,15 @@ pub struct DeviceManager {
     router: Router,
     shutdown: Arc<AtomicBool>,
     flash_in_flight: Arc<AtomicBool>,
-    /// A keyboard or headset write is running; shutdown waits for it like for a flash write.
+    /// A keyboard, headset or camera write is running; shutdown waits for it like for a
+    /// flash write.
     keychron_write_in_flight: Arc<AtomicBool>,
     sony_write_in_flight: Arc<AtomicBool>,
+    camera_write_in_flight: Arc<AtomicBool>,
     thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
     sony_thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
     keychron_thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
+    camera_thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -507,6 +575,7 @@ impl DeviceManager {
         let flash_in_flight = Arc::new(AtomicBool::new(false));
         let keychron_write_in_flight = Arc::new(AtomicBool::new(false));
         let sony_write_in_flight = Arc::new(AtomicBool::new(false));
+        let camera_write_in_flight = Arc::new(AtomicBool::new(false));
         let (commands, command_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let config_dir = app.path().app_config_dir().ok();
@@ -559,6 +628,30 @@ impl DeviceManager {
             }
         };
 
+        let (camera_commands, camera_rx) = mpsc::channel();
+        let (camera_done_tx, camera_done_rx) = mpsc::channel();
+        let camera_worker = BrioWorker {
+            app: app.clone(),
+            state: Arc::clone(&state),
+            commands: camera_rx,
+            shutdown: Arc::clone(&shutdown),
+            write_in_flight: Arc::clone(&camera_write_in_flight),
+            config_dir: config_dir.clone(),
+        };
+        let camera_spawned = thread::Builder::new()
+            .name("brio-worker".into())
+            .spawn(move || {
+                camera_worker.run();
+                let _ = camera_done_tx.send(());
+            });
+        let camera_thread = match camera_spawned {
+            Ok(handle) => Some((handle, camera_done_rx)),
+            Err(e) => {
+                log_line!("myhub: cannot start the camera worker: {e}");
+                None
+            }
+        };
+
         let worker = Worker {
             app,
             config_dir: config_dir.clone(),
@@ -592,14 +685,17 @@ impl DeviceManager {
                 logitech: commands,
                 sony: sony_commands,
                 keychron: keychron_commands,
+                camera: camera_commands,
             },
             shutdown,
             flash_in_flight,
             keychron_write_in_flight,
             sony_write_in_flight,
+            camera_write_in_flight,
             thread: Mutex::new(thread),
             sony_thread: Mutex::new(sony_thread),
             keychron_thread: Mutex::new(keychron_thread),
+            camera_thread: Mutex::new(camera_thread),
         }
     }
 
@@ -645,6 +741,23 @@ impl DeviceManager {
         op: SonyWrite,
     ) -> Option<Receiver<Result<DeviceDetail, String>>> {
         self.router.sony_write(id, op)
+    }
+
+    /// Asks the camera worker to change one control. Another device id is refused with
+    /// `notSupported`; `None` when the worker is gone.
+    pub fn request_camera_control(
+        &self,
+        id: &str,
+        control: String,
+        request: Result<WriteRequest, String>,
+    ) -> Option<Receiver<Result<DeviceDetail, String>>> {
+        self.router.camera_control(id, control, request)
+    }
+
+    /// Asks the camera worker to reset its controls. Same refusals as
+    /// [`DeviceManager::request_camera_control`].
+    pub fn request_camera_reset(&self, id: &str) -> Option<Receiver<Result<DeviceDetail, String>>> {
+        self.router.camera_reset(id)
     }
 
     /// Asks the keyboard worker to make `profile` (0-based) the active HE profile. Any
@@ -695,6 +808,7 @@ impl DeviceManager {
         ScanWaker {
             logitech: self.router.logitech.clone(),
             keychron: self.router.keychron.clone(),
+            camera: self.router.camera.clone(),
         }
     }
 
@@ -735,8 +849,8 @@ impl DeviceManager {
     /// bounded in case a worker is stuck in a device read.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // A write already running is not interrupted: wait for it, all three against one
-        // deadline.
+        // A write already running is not interrupted: wait for it. The camera has its own
+        // short bound, the others wait against one deadline.
         let end = Instant::now() + FLASH_SHUTDOWN_WAIT;
         for (flag, what) in [
             (&self.flash_in_flight, "flash"),
@@ -747,10 +861,16 @@ impl DeviceManager {
                 log_line!("myhub: a {what} write is still running after {FLASH_SHUTDOWN_WAIT:?}");
             }
         }
+        if !wait_for_flash(&self.camera_write_in_flight, CAMERA_WRITE_SHUTDOWN_WAIT) {
+            log_line!(
+                "myhub: a camera write is still running after {CAMERA_WRITE_SHUTDOWN_WAIT:?}"
+            );
+        }
         self.router.wake_all();
         // Stop order: the keyboard worker first (one listen, 200 ms), then the headset
         // worker (it sees the flag within one poll, 200 ms; a connect in progress is not
         // interrupted), then the G502 worker. A new worker gets one line here.
+        join_worker(&self.camera_thread, CAMERA_SHUTDOWN_WAIT, "camera worker");
         join_worker(
             &self.keychron_thread,
             KEYCHRON_SHUTDOWN_WAIT,
@@ -872,6 +992,41 @@ pub fn keyboard_status_text(detail: Option<&DeviceDetail>, language: Language) -
         (Some(n), Language::Pl) => format!("{name}: profil {n}"),
         (Some(n), _) => format!("{name}: profile {n}"),
         (None, _) => name.clone(),
+    })
+}
+
+/// Tray status line for the camera: `Brio 300`, with a note when it cannot be read as usual,
+/// `Brio 300: disconnected` / `Brio 300: rozłączona` while unplugged; `None` without a
+/// camera.
+pub fn camera_status_text(detail: Option<&DeviceDetail>, language: Language) -> Option<String> {
+    let detail = detail?;
+    let name = detail
+        .summary
+        .name
+        .strip_prefix("Logitech ")
+        .unwrap_or(&detail.summary.name);
+    let note = if detail.summary.connection == Connection::Disconnected {
+        Some(("rozłączona", "disconnected"))
+    } else {
+        detail
+            .camera
+            .as_ref()
+            .and_then(|c| c.status)
+            .map(|status| match status {
+                CameraStatus::MultipleCameras => {
+                    ("podłączono więcej niż jedną", "more than one connected")
+                }
+                CameraStatus::ControlsUnavailable => (
+                    "ustawienia jeszcze niedostępne",
+                    "controls not available yet",
+                ),
+                CameraStatus::ReadFailed => ("błąd odczytu", "read error"),
+            })
+    };
+    Some(match (note, language) {
+        (Some((pl, _)), Language::Pl) => format!("{name}: {pl}"),
+        (Some((_, en)), _) => format!("{name}: {en}"),
+        (None, _) => name.to_owned(),
     })
 }
 
@@ -1251,7 +1406,7 @@ fn record_save_mode<L: HidLink>(device: &mut Device<L>, prefs_path: Option<&Path
 
 /// Loads the prefs file, changes it and saves it atomically. A failure to save
 /// is logged: the change is applied on the device either way.
-fn update_prefs(path: &Path, change: impl FnOnce(&mut DevicePrefs)) {
+pub(crate) fn update_prefs(path: &Path, change: impl FnOnce(&mut DevicePrefs)) {
     let mut prefs = settings::load_prefs(path).unwrap_or_default();
     change(&mut prefs);
     if let Err(e) = settings::save_prefs(path, &prefs) {
@@ -3892,10 +4047,12 @@ mod tests {
         let (logitech, logitech_rx) = mpsc::channel();
         let (sony, sony_rx) = mpsc::channel();
         let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, _camera_rx) = mpsc::channel();
         let router = Router {
             logitech,
             sony,
             keychron,
+            camera,
         };
         assert!(router.refresh(sony_wf_c710n::DEVICE_ID).is_some());
         assert!(matches!(
@@ -3924,10 +4081,12 @@ mod tests {
         let (logitech, logitech_rx) = mpsc::channel();
         let (sony, sony_rx) = mpsc::channel();
         let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, _camera_rx) = mpsc::channel();
         let router = Router {
             logitech,
             sony,
             keychron,
+            camera,
         };
         assert!(router.refresh("nope").is_none());
         let code = |answer: Option<Receiver<Result<DeviceDetail, String>>>| {
@@ -3955,10 +4114,12 @@ mod tests {
         let (logitech, logitech_rx) = mpsc::channel();
         let (sony, sony_rx) = mpsc::channel();
         let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, _camera_rx) = mpsc::channel();
         let router = Router {
             logitech,
             sony,
             keychron,
+            camera,
         };
         let id = sony_wf_c710n::DEVICE_ID;
         let answer = router.write(id, WriteOp::ReportRate(500)).unwrap();
@@ -3985,10 +4146,12 @@ mod tests {
         let (logitech, logitech_rx) = mpsc::channel();
         let (sony, sony_rx) = mpsc::channel();
         let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, _camera_rx) = mpsc::channel();
         let router = Router {
             logitech,
             sony,
             keychron,
+            camera,
         };
         let id = keychron_k2he::DEVICE_ID;
         let answer = router.write(id, WriteOp::Dpi(800)).unwrap();
@@ -4007,14 +4170,70 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_profile_reaches_only_the_keyboard_worker() {
+    fn the_camera_id_takes_a_refresh_and_the_camera_commands_only() {
         let (logitech, logitech_rx) = mpsc::channel();
         let (sony, sony_rx) = mpsc::channel();
         let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, camera_rx) = mpsc::channel();
         let router = Router {
             logitech,
             sony,
             keychron,
+            camera,
+        };
+        let id = logitech_brio300::DEVICE_ID;
+        let code = |answer: Option<Receiver<Result<DeviceDetail, String>>>| {
+            answer.unwrap().try_recv().unwrap().unwrap_err()
+        };
+        assert_eq!(code(router.write(id, WriteOp::Dpi(800))), "notSupported");
+        assert_eq!(code(router.mode(id, true)), "notSupported");
+        let save = router.save(id, SaveRequest::default()).unwrap();
+        assert_eq!(save.try_recv().unwrap().unwrap_err(), "notSupported");
+        let op = SonyWrite::eq_preset(1).unwrap();
+        assert_eq!(code(router.sony_write(id, op)), "notSupported");
+        assert_eq!(code(router.keyboard_profile(id, 1)), "notSupported");
+        assert!(camera_rx.try_recv().is_err());
+        // Its own commands reach it, and only with this id.
+        for other in [DEVICE_ID, keychron_k2he::DEVICE_ID, "nope"] {
+            assert_eq!(code(router.camera_reset(other)), "notSupported");
+        }
+        assert!(camera_rx.try_recv().is_err());
+        let request = Ok(WriteRequest::Auto);
+        assert!(
+            router
+                .camera_control(id, "gain".to_owned(), request)
+                .is_some()
+        );
+        assert!(matches!(
+            camera_rx.try_recv(),
+            Ok(CameraCommand::Set { .. })
+        ));
+        assert!(router.camera_reset(id).is_some());
+        assert!(matches!(
+            camera_rx.try_recv(),
+            Ok(CameraCommand::Reset { .. })
+        ));
+        assert!(router.refresh(id).is_some());
+        assert!(matches!(
+            camera_rx.try_recv(),
+            Ok(CameraCommand::Refresh { .. })
+        ));
+        assert!(logitech_rx.try_recv().is_err());
+        assert!(sony_rx.try_recv().is_err());
+        assert!(keychron_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn keyboard_profile_reaches_only_the_keyboard_worker() {
+        let (logitech, logitech_rx) = mpsc::channel();
+        let (sony, sony_rx) = mpsc::channel();
+        let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, _camera_rx) = mpsc::channel();
+        let router = Router {
+            logitech,
+            sony,
+            keychron,
+            camera,
         };
         for id in [DEVICE_ID, sony_wf_c710n::DEVICE_ID, "nope"] {
             let answer = router.keyboard_profile(id, 1).unwrap();
@@ -4042,10 +4261,12 @@ mod tests {
         let (logitech, logitech_rx) = mpsc::channel();
         let (sony, sony_rx) = mpsc::channel();
         let (keychron, keychron_rx) = mpsc::channel();
+        let (camera, _camera_rx) = mpsc::channel();
         let router = Router {
             logitech,
             sony,
             keychron,
+            camera,
         };
         let travel = || KeyboardWrite::travel(1, TravelModeArg::Static, 2.0, 0.4, 0.4);
         let light = || KeyboardWrite::lighting(Some(3), None, None, None, None);
@@ -4145,7 +4366,11 @@ mod tests {
 
     #[test]
     fn slots_are_in_list_order_with_their_ids() {
-        assert_eq!(Slot::ALL, [Slot::Logitech, Slot::Sony, Slot::Keychron]);
+        assert_eq!(
+            Slot::ALL,
+            [Slot::Logitech, Slot::Sony, Slot::Keychron, Slot::Camera]
+        );
+        assert_eq!(Slot::Camera.id(), "logitech-brio300");
         assert_eq!(Slot::Keychron.id(), keychron_k2he::DEVICE_ID);
         assert_eq!(Slot::Logitech.id(), DEVICE_ID);
         assert_eq!(Slot::Sony.id(), sony_wf_c710n::DEVICE_ID);

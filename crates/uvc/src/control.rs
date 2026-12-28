@@ -42,6 +42,39 @@ pub enum ControlId {
 }
 
 impl ControlId {
+    pub const ALL: [Self; 23] = [
+        Self::Brightness,
+        Self::Contrast,
+        Self::Hue,
+        Self::Saturation,
+        Self::Sharpness,
+        Self::Gamma,
+        Self::ColorEnable,
+        Self::WhiteBalanceTemperature,
+        Self::WhiteBalanceComponent,
+        Self::BacklightCompensation,
+        Self::Gain,
+        Self::PowerLineFrequency,
+        Self::DigitalMultiplier,
+        Self::DigitalMultiplierLimit,
+        Self::ExposureTimeAbsolute,
+        Self::AutoExposureMode,
+        Self::AutoExposurePriority,
+        Self::Zoom,
+        Self::Pan,
+        Self::Tilt,
+        Self::Roll,
+        Self::Iris,
+        Self::Focus,
+    ];
+
+    /// The control with this variant name, ignoring case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|id| format!("{id:?}").eq_ignore_ascii_case(name))
+    }
+
     /// Unit and control selector from the UVC 1.5 specification. `Pan` and `Tilt` share
     /// one selector (PanTilt absolute). `None` for controls UVC does not define.
     pub fn uvc(self) -> Option<(UvcUnit, u8)> {

@@ -57,7 +57,7 @@ const generic = {
   keyboard: renderDef(keyboard1x, keyboard2x),
   headset: renderDef(headset1x, headset2x),
   gamepad: renderDef(gamepad1x, gamepad2x),
-} satisfies Record<DeviceKind, IllustrationDef>;
+} satisfies Record<Exclude<DeviceKind, "camera">, IllustrationDef>;
 
 const registry: Record<string, Partial<Record<IllustrationView, IllustrationDef>>> = {
   g502x: {
@@ -80,5 +80,6 @@ export function resolveIllustration(
 ): IllustrationDef | null {
   const exact = key ? registry[key]?.[view] : undefined;
   if (exact) return exact;
-  return view === "hero" && kind ? generic[kind] : null;
+  // There is no camera render: the caller shows the kind icon.
+  return view === "hero" && kind && kind !== "camera" ? generic[kind] : null;
 }

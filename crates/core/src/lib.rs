@@ -5,6 +5,8 @@
 //! lowercase (or camelCase where noted) strings. They carry data only; device
 //! modules fill them and the app forwards them unchanged.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// What kind of peripheral a device is.
@@ -15,6 +17,7 @@ pub enum DeviceKind {
     Keyboard,
     Headset,
     Gamepad,
+    Camera,
 }
 
 /// Whether the device is reachable right now. `Disconnected` means paired but
@@ -62,6 +65,64 @@ pub struct DeviceDetail {
     pub headset: Option<HeadsetView>,
     /// Keyboard data (Keychron K2 HE); `None` for devices that are not keyboards.
     pub keyboard: Option<KeyboardView>,
+    /// Webcam data (Logitech Brio 300); `None` for devices that are not cameras.
+    pub camera: Option<CameraView>,
+}
+
+/// Webcam image controls and firmware (read only for now).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraView {
+    /// Only the controls the camera supports, in a fixed order.
+    pub controls: Vec<CameraControl>,
+    /// `major.minor.build`; the layout of the raw bytes is unconfirmed.
+    pub firmware: Option<String>,
+    /// The 4 firmware bytes as lowercase hex.
+    pub firmware_raw: Option<String>,
+    /// Why there is less to show than usual; `None` when all is well.
+    pub status: Option<CameraStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CameraStatus {
+    /// Two or more cameras of this model: none is read.
+    MultipleCameras,
+    /// This platform cannot read the controls yet.
+    ControlsUnavailable,
+    /// Reading the controls failed.
+    ReadFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CameraUnit {
+    /// The driver's own number.
+    Raw,
+    /// Seconds as a power of two: -5 is 1/32 s.
+    Log2Seconds,
+    /// Units of 100 microseconds.
+    HundredMicroseconds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraControl {
+    /// Stable name, e.g. `whiteBalanceTemperature`.
+    pub id: String,
+    pub supported: bool,
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+    pub default: i32,
+    /// `None` when the value could not be read.
+    pub current: Option<i32>,
+    pub unit: CameraUnit,
+    pub can_auto: bool,
+    pub can_manual: bool,
+    /// The current mode; `None` when it could not be read.
+    pub auto: Option<bool>,
+    pub writable: bool,
 }
 
 impl DeviceDetail {
@@ -93,6 +154,20 @@ pub struct DevicePrefs {
     /// The user profile sector (1..=5) that was active when app control was
     /// entered; the mouse reports no profile while in host mode.
     pub profile: Option<u16>,
+    /// Webcam controls the user changed in the app, by control id. Empty for other
+    /// devices.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub camera: BTreeMap<String, CameraSetting>,
+}
+
+/// What the user chose for one webcam control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraSetting {
+    pub auto: bool,
+    /// The manual value; `None` when the user only ever chose auto.
+    pub value: Option<i32>,
+    pub unit: CameraUnit,
 }
 
 /// Coarse battery level reported by the mouse (0x1004 byte 1) [INF].
@@ -530,6 +605,7 @@ mod tests {
             }),
             headset: None,
             keyboard: None,
+            camera: None,
             onboard: Some(OnboardView {
                 mode: Some(OnboardMode::Host),
                 active_profile: None,
@@ -668,6 +744,7 @@ mod tests {
             report_rate_hz: None,
             mode: OnboardMode::Host,
             profile: Some(3),
+            camera: Default::default(),
         };
         let json = serde_json::to_string(&prefs).unwrap();
         assert_eq!(
@@ -680,6 +757,16 @@ mod tests {
         assert_eq!(old.profile, None);
         let old: DevicePrefs = serde_json::from_str(r#"{"dpi":800,"mode":"host"}"#).unwrap();
         assert_eq!(old.profile, None);
+        // An old file has no camera section; a stored one survives the round trip.
+        assert!(old.camera.is_empty());
+        let text = r#"{"camera":{"gain":{"auto":false,"value":7,"unit":"raw"}}}"#;
+        let camera: DevicePrefs = serde_json::from_str(text).unwrap();
+        assert_eq!(camera.camera["gain"].value, Some(7));
+        assert!(
+            serde_json::to_string(&camera)
+                .unwrap()
+                .contains(r#""unit":"raw""#)
+        );
         assert_eq!(serde_json::from_str::<DevicePrefs>(&json).unwrap(), prefs);
         assert_eq!(
             serde_json::from_str::<DevicePrefs>("{}").unwrap(),

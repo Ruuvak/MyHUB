@@ -170,5 +170,6 @@ pub fn to_detail(snapshot: &Snapshot, connected: bool) -> DeviceDetail {
         onboard: None,
         headset: Some(headset_view(snapshot)),
         keyboard: None,
+        camera: None,
     }
 }

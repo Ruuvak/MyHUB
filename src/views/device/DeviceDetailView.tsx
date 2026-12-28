@@ -17,6 +17,7 @@ import { HeadsetPanel } from "./HeadsetPanel";
 import { KeyboardPanel } from "./KeyboardPanel";
 import { lowestBud } from "../../lib/headset";
 import { ButtonsTab } from "./ButtonsTab";
+import { CameraPanel } from "./CameraPanel";
 import { PerformanceTab } from "./PerformanceTab";
 import { ProfilesTab } from "./ProfilesTab";
 
@@ -27,7 +28,7 @@ interface DeviceDetailViewProps {
   onOpenSettings: () => void;
 }
 
-/** Page for one device: hero row, tabs and the footer note. Buttons and profiles are read-only; DPI and report rate are editable when the backend allows it. */
+/** Page for one device: hero row, the panel or tabs of its kind and the footer note. Buttons and profiles are read-only; DPI and report rate are editable when the backend allows it. */
 export function DeviceDetailView({ summary, ui, onUiChange, onOpenSettings }: DeviceDetailViewProps) {
   const t = useT();
   const { detail, refreshing, refresh, applyDetail } = useDeviceDetail(summary.id);
@@ -47,7 +48,11 @@ export function DeviceDetailView({ summary, ui, onUiChange, onOpenSettings }: De
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <Hero detail={detail} summary={summary} refreshing={refreshing} onRefresh={refresh} />
 
-      {detail.headset ? (
+      {detail.camera ? (
+        <div className="animate-page">
+          <CameraPanel detail={detail} onDetail={applyDetail} />
+        </div>
+      ) : detail.headset ? (
         <div className="animate-page">
           <HeadsetPanel detail={detail} onDetail={applyDetail} />
         </div>
@@ -123,7 +128,7 @@ function Hero({
           </Badge>
         </div>
         <div className="mt-4 flex items-end gap-4">
-          {detail.keyboard ? null : (
+          {detail.keyboard || detail.camera ? null : (
           <div className="w-44">
             {onPower ? (
               <ChargingLabel battery={detail.battery} className="text-xs" />

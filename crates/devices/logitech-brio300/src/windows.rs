@@ -1,8 +1,10 @@
 //! Windows backend. All `unsafe` of this crate lives here.
 //!
-//! Read only: PnP enumeration, the USB hub descriptor ioctls, the `GetRange`/`Get`
-//! calls of `IAMVideoProcAmp` and `IAMCameraControl`, and `IKsControl` GET and
-//! basic-support queries. No `Set` call, no graph, no pin.
+//! Reads: PnP enumeration, the USB hub descriptor ioctls, the `GetRange`/`Get`
+//! calls of `IAMVideoProcAmp` and `IAMCameraControl`, and `IKsControl` GET,
+//! basic-support and set-support queries. No graph, no pin.
+//! The only writes are the two `Set` calls in [`write_control`]; `IKsControl` is never
+//! used to set anything.
 //! Device paths and instance ids stay inside this module, they can hold the serial.
 
 use std::ffi::c_void;
@@ -48,8 +50,9 @@ use windows::core::{GUID, HRESULT, Interface, PCWSTR, w};
 
 use crate::discovery;
 use crate::{
-    CheckedXuRequest, ControlId, ControlRange, ControlReading, Descriptors, DeviceNode, PRODUCT_ID,
-    ProbeError, RawDescriptors, VENDOR_ID, XuNode, XuPolicy, XuQuery, XuUnit,
+    CheckedControlWrite, CheckedXuRequest, ControlId, ControlPolicy, ControlRange, ControlReading,
+    Descriptors, DeviceNode, PRODUCT_ID, ProbeError, RawDescriptors, VENDOR_ID, ValueUnit, XuNode,
+    XuPolicy, XuQuery, XuUnit, verify_read_back,
 };
 
 /// Lower case match for hardware ids, instance ids and device paths.
@@ -480,6 +483,14 @@ struct Range {
     caps: i32,
 }
 
+/// DirectShow counts exposure time in log2 seconds, unlike UVC and V4L2.
+fn unit_of(id: ControlId) -> ValueUnit {
+    match id {
+        ControlId::ExposureTimeAbsolute => ValueUnit::Log2Seconds,
+        _ => ValueUnit::Raw,
+    }
+}
+
 fn reading(
     id: ControlId,
     range: windows::core::Result<Range>,
@@ -504,6 +515,7 @@ fn reading(
         id,
         supported: true,
         range: Some(ControlRange {
+            unit: unit_of(id),
             min: range.min,
             max: range.max,
             step: range.step,
@@ -557,6 +569,63 @@ pub fn read_controls() -> Result<Vec<ControlReading>, ProbeError> {
     let mut readings: Vec<ControlReading> = read_properties!(proc_amp, PROC_AMP).collect();
     readings.extend(read_properties!(camera, CAMERA));
     Ok(readings)
+}
+
+/// One `Set` of a control, between two reads of it on the same interface. The request is
+/// checked again against the range read here, just before the write.
+macro_rules! write_property {
+    ($interface:expr, $entry:expr, $write:expr) => {{
+        let table = [$entry];
+        let read = || {
+            read_properties!($interface, table)
+                .next()
+                .ok_or(ProbeError::Unsupported("no such property"))
+        };
+        let before = read()?;
+        let checked = ControlPolicy::check_write($write.control(), $write.request(), &before)?;
+        let flags = if checked.auto() {
+            FLAG_AUTO
+        } else {
+            FLAG_MANUAL
+        };
+        // SAFETY: plain integer arguments.
+        if let Err(error) = unsafe { $interface.Set($entry.0, checked.value(), flags) } {
+            let (mut value, mut flags) = (0, 0);
+            // SAFETY: two out parameters.
+            let now = unsafe { $interface.Get($entry.0, &mut value, &mut flags) }
+                .ok()
+                .map(|()| (value, flags & FLAG_AUTO != 0));
+            return Err(ProbeError::SetFailed {
+                control: checked.control(),
+                detail: error.to_string(),
+                now,
+            });
+        }
+        verify_read_back(&checked, read()?)
+    }};
+}
+
+/// Writes one standard control once and returns what the camera reports afterwards.
+pub fn write_control(write: &CheckedControlWrite) -> Result<ControlReading, ProbeError> {
+    // Declared first so that it is dropped after every COM pointer.
+    let _apartment = Apartment::enter();
+    let filter = capture_filter()?;
+    let id = write.control();
+    if let Some(&entry) = PROC_AMP.iter().find(|(_, control)| *control == id) {
+        let proc_amp: IAMVideoProcAmp = filter
+            .cast()
+            .map_err(|e| os_error("querying IAMVideoProcAmp", e))?;
+        write_property!(proc_amp, entry, write)
+    } else if let Some(&entry) = CAMERA.iter().find(|(_, control)| *control == id) {
+        let camera: IAMCameraControl = filter
+            .cast()
+            .map_err(|e| os_error("querying IAMCameraControl", e))?;
+        write_property!(camera, entry, write)
+    } else {
+        Err(ProbeError::Unsupported(
+            "the control has no Windows property",
+        ))
+    }
 }
 
 /// Largest extension unit value this module reads.

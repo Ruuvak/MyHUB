@@ -4,6 +4,7 @@ pub mod logfile;
 
 pub mod access;
 pub mod backup;
+pub mod brio;
 pub mod device_manager;
 pub mod flyout;
 pub mod hotplug;
@@ -16,14 +17,16 @@ pub mod updater;
 use std::sync::Mutex;
 
 use serde::Serialize;
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 use device_manager::{
-    DeviceManager, REFRESH_WAIT, SAVE_WAIT, SaveRequest, SaveResult, WRITE_WAIT, WriteOp, lock,
+    CAMERA_RESET_WAIT, DeviceManager, REFRESH_WAIT, SAVE_WAIT, SaveRequest, SaveResult, WRITE_WAIT,
+    WriteOp, lock,
 };
 use keychron::{KEYBOARD_SETTINGS_WAIT, KEYBOARD_WRITE_WAIT, TravelModeArg};
-use myhub_core::{DeviceDetail, DevicePrefs, DeviceSummary};
+use myhub_core::{CameraUnit, DeviceDetail, DevicePrefs, DeviceSummary};
 use settings::{Settings, SettingsState};
 use sony::{AmbientArg, NcModeArg, SONY_WRITE_WAIT, SonyWrite, ToggleArg};
 
@@ -32,6 +35,8 @@ struct HotplugState(Mutex<Option<hotplug::Hotplug>>);
 
 const SETTINGS_CHANGED_EVENT: &str = "settings-changed";
 const SELECT_DEVICE_EVENT: &str = "select-device";
+/// Sent to the main window when it hides to the tray, so the camera preview stops.
+const MAIN_HIDDEN_EVENT: &str = "main-window-hidden";
 /// Argument the OS autostart entry passes; such a launch always starts hidden in the tray.
 const AUTOSTART_ARG: &str = "--autostart";
 
@@ -311,6 +316,53 @@ async fn run_mode(
     .map_err(|e| e.to_string())?
 }
 
+/// Changes one control of the webcam: `auto: true`, or `value` with its `unit`. Only the
+/// camera id is accepted. Needs `allowDeviceWrites`. Errors: `writesDisabled`,
+/// `disconnected`, `notSupported`, `outOfRange`, `verifyFailed`, `deviceError:<kind>`.
+#[tauri::command]
+async fn set_camera_control(
+    devices: State<'_, DeviceManager>,
+    id: String,
+    control: String,
+    auto: Option<bool>,
+    value: Option<i32>,
+    unit: Option<CameraUnit>,
+) -> Result<DeviceDetail, String> {
+    let request = brio::camera_request(auto, value, unit);
+    let answer = devices
+        .request_camera_control(&id, control, request)
+        .ok_or_else(|| "disconnected".to_owned())?;
+    wait_camera(answer, WRITE_WAIT).await
+}
+
+/// Puts the webcam's writable controls back to auto or their defaults and forgets the
+/// stored settings. Same errors as `set_camera_control`, and `deviceError:reset` when a
+/// control could not be reset.
+#[tauri::command]
+async fn reset_camera_controls(
+    devices: State<'_, DeviceManager>,
+    id: String,
+) -> Result<DeviceDetail, String> {
+    let answer = devices
+        .request_camera_reset(&id)
+        .ok_or_else(|| "disconnected".to_owned())?;
+    wait_camera(answer, CAMERA_RESET_WAIT).await
+}
+
+/// Waits for a camera answer off the async worker threads.
+async fn wait_camera(
+    answer: std::sync::mpsc::Receiver<Result<DeviceDetail, String>>,
+    wait: std::time::Duration,
+) -> Result<DeviceDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        answer
+            .recv_timeout(wait)
+            .map_err(|_| "deviceError:timeout".to_owned())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Makes HE profile `profile` (0-based) the active one on the K2 HE. Only the keyboard id
 /// is accepted. Needs `allowDeviceWrites` and the keyboard on the cable; the app never
 /// sends A9 1F. Errors: `writesDisabled`, `usbRequired`, `disconnected`, `busy`,
@@ -442,6 +494,24 @@ fn hide_flyout(app: AppHandle) {
     flyout::hide(&app);
 }
 
+/// WebKitGTK ships with media streams off; the camera preview needs them.
+#[cfg(target_os = "linux")]
+fn enable_media_stream(app: &AppHandle) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+
+    let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) else {
+        return;
+    };
+    let result = window.with_webview(|webview| {
+        if let Some(settings) = WebViewExt::settings(&webview.inner()) {
+            settings.set_enable_media_stream(true);
+        }
+    });
+    if let Err(e) = result {
+        log_line!("myhub: cannot enable media streams: {e}");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -449,6 +519,14 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main_window(app);
         }))
+        // The camera preview of the main window; nothing else is granted, the microphone
+        // included.
+        .on_permission_request(|webview, kind| match kind {
+            PermissionKind::Camera if webview.label() == tray::MAIN_WINDOW => {
+                PermissionResponse::Allow
+            }
+            _ => PermissionResponse::Default,
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_positioner::init())
         .plugin(tauri_plugin_autostart::init(
@@ -462,6 +540,8 @@ pub fn run() {
                 log_line!("myhub: cannot open the log file in {}: {e}", dir.display());
             }
             log_line!("myhub: starting, version {}", env!("CARGO_PKG_VERSION"));
+            #[cfg(target_os = "linux")]
+            enable_media_stream(app.handle());
             let config_dir = app.path().app_config_dir()?;
             let state = SettingsState::load(config_dir.join(settings::SETTINGS_FILE));
             let current = state.get();
@@ -508,6 +588,9 @@ pub fn run() {
                         if close_to_tray && has_tray {
                             api.prevent_close();
                             let _ = window.hide();
+                            if let Err(e) = app.emit_to(tray::MAIN_WINDOW, MAIN_HIDDEN_EVENT, ()) {
+                                log_line!("myhub: cannot emit {MAIN_HIDDEN_EVENT}: {e}");
+                            }
                         } else {
                             // The hidden flyout window would keep the app
                             // alive after the main window is gone.
@@ -545,6 +628,8 @@ pub fn run() {
             set_eq_bands,
             set_headset_toggle,
             set_keyboard_profile,
+            set_camera_control,
+            reset_camera_controls,
             set_keyboard_travel,
             set_keyboard_lighting,
             open_main_window,

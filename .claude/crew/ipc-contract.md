@@ -65,6 +65,7 @@ hide_flyout()
 "devices-changed"        payload DeviceSummary[]
 "device-detail-changed"  payload DeviceDetail
 "select-device"          payload string (device id), sent to the main window
+"main-window-hidden"     no payload, sent to the main window when it hides to the tray (the camera preview stops)
 "settings-changed"       payload Settings (existing)
 
 ## F5 additions (volatile settings, route a)
@@ -143,7 +144,7 @@ Disconnected semantics: the headset worker keeps the last values and sets connec
 refresh_device("sony-wf-c710n") re-reads battery, NC/ASM and EQ with GETs and answers the new detail; null while disconnected or absent. Live changes (battery, NC/ASM, EQ, multipoint, sidetone) arrive as "device-detail-changed".
 Backoff: after 3 failed connects in a row the retry interval grows to 60 s (buds in the case); a refresh_device call for the headset, or a successful connect, returns to the short schedule. A refresh the headset worker cannot answer within 5 s (it is busy connecting or in slow reads) is answered with the cached detail instead of null, so the UI keeps the last values; the worker still finishes and emits "device-detail-changed". A worker panic republishes the headset as disconnected.
 Mouse commands with the headset id (set_dpi, set_report_rate, enter_temporary_mode, leave_temporary_mode, save_profile_to_mouse) answer the error "notSupported" without reaching any worker. get_device_prefs answers null (no prefs yet; the id is in the known list for the prefs file only).
-The tray icon follows the first known device in list order; the menu shows one status row per known device, at most 3 ("WF-C710N: 80%"). A disconnected headset reads "WF-C710N: asleep" (en) or "WF-C710N: uśpiona" (pl), the same wording as the mouse.
+The tray icon follows the first known device in list order; the menu shows one status row per known device, at most 4 ("WF-C710N: 80%"). A disconnected headset reads "WF-C710N: asleep" (en) or "WF-C710N: uśpiona" (pl), the same wording as the mouse.
 KNOWN_DEVICE_IDS includes the headset id, so get_device_prefs would parse a Sony prefs file as the mouse DevicePrefs. Harmless now (no such file is written); revisit before headset prefs exist.
 
 ### Headset write commands
@@ -207,8 +208,37 @@ Success: the worker patches the current profile's global word (travel) or the li
 Budget: reads inside select_profile, set_travel_global and set_lighting are single attempts (no resend after a timeout; the session flag is crate internal), so a sequence costs at most one 1 s reply timeout per frame: travel up to 7 frames, lighting up to 17 (12 reads, 4 VIA 07, VIA 09 03), plus the 250 ms write gaps. The caller waits 25 s for travel and lighting, the worker deadline is 23 s (margin 2 s), and a write starts only with 20 s left. The re-read after an error uses the normal read retries; in the worst case (a mute lighting write at the end of a long sequence) the caller can give up first with "deviceError:timeout" and the UI re-reads.
 UI: the HE card edits the ACTIVE profile only (mode Static / Rapid Trigger, actuation 0.2..3.8 mm, Rapid Trigger press and release 0.1..3.8 mm, step 0.1 mm); the lighting card edits effect, brightness (shown in percent), speed, hue and saturation. Both show only when !readOnly && keyboard.configurable && !keyboard.otherConfigurator, otherwise the read-only display. Staged locally with "Save to keyboard" and "Reset"; errors inline. The lighting card says neutrally that the keyboard may store brightness one step lower. Demo (?demo=k2he&writes=1): the commands update the fixture locally with the same preconditions, brightness stored one lower.
 
+## Logitech Brio 300
+Device id "logitech-brio300", name "Logitech Brio 300", kind "camera", vendor "Logitech", transport "USB", protocol "UVC", illustration null (the UI shows the generic placeholder), batteryPercent null, battery, dpi, reportRate, onboard, headset and keyboard null. list_devices order: G502, headset, keyboard, camera. Same commands and events as the other devices. readOnly = !(settings.allowDeviceWrites && connected && the platform can write (Windows only today)); a settings change republishes it. Writes: the two camera commands below. Every write command of the other devices with this id answers "notSupported" without reaching a worker, and the camera commands answer "notSupported" for every other id.
+DeviceDetail gains camera: CameraView | null (null for the other devices).
+CameraView {
+  controls: CameraControl[]        // only supported ones, in this order: brightness, contrast, saturation, sharpness, gain, whiteBalanceTemperature, exposureTimeAbsolute, backlightCompensation, powerLineFrequency, autoExposurePriority
+  firmware: string | null          // "b1.b0.u16le(b2,b3)" of the 4 bytes of Device Information XU selector 1; the layout is UNCONFIRMED
+  firmwareRaw: string | null       // the 4 bytes as lowercase hex, "00012500" reads as "1.0.37"
+  status: "multipleCameras" | "controlsUnavailable" | "readFailed" | null
+}
+CameraControl { id: string; supported: boolean (always true); min: number; max: number; step: number; default: number; current: number | null; unit: "raw" | "log2Seconds" | "hundredMicroseconds"; canAuto: boolean; canManual: boolean; auto: boolean | null (current mode); writable: boolean }
+Status: "multipleCameras" = two or more Brio 300: connected, controls empty, firmware null, nothing is read. "controlsUnavailable" = the platform cannot read controls yet (Linux): controls empty, firmware may be set. "readFailed" = reading the controls failed: connected, controls empty; a hotplug wake or a refresh tries again. A failed firmware read only leaves firmware and firmwareRaw null.
+writable is true only when readOnly is false, the control is on the app list (brightness, contrast, saturation, sharpness, gain, whiteBalanceTemperature, exposureTimeAbsolute, backlightCompensation) and the camera reports the capability (manual, or auto for white balance and exposure). powerLineFrequency and autoExposurePriority are never written by the app.
+
+### Camera commands
+set_camera_control({ id, control, auto: true }) or set_camera_control({ id, control, value: number, unit }) -> DeviceDetail or error string. control = CameraControl.id.
+reset_camera_controls({ id }) -> DeviceDetail or error string. Every writable control: white balance and exposure to auto when the camera has auto, every other one to the camera's default as a manual value; then the stored camera settings are cleared (also when a control failed).
+Order of checks in the worker: allowDeviceWrites ("writesDisabled"), control on the app list and platform ("notSupported"), camera connected and module on ("disconnected"). Then one fresh range read, the crate policy, a pause so writes are 250 ms apart, one write with read-back. The published detail carries the value read back.
+Errors: "writesDisabled", "disconnected", "notSupported" (not writable, unknown control, two cameras), "outOfRange" (also a wrong unit), "verifyFailed" (read-back differs), "deviceError:set" (the camera refused the write), "deviceError:os", "deviceError:read" (current value unknown), "deviceError:reset" (reset: at least one control failed), "busy" (superseded: a newer set of the same control or a reset was queued behind this one, nothing sent; the UI shows nothing), "deviceError:timeout" (worker deadline, nothing sent for that control; on the caller side the state is unknown and the UI re-reads). The caller waits 10 s for a set and 30 s for a reset, the worker deadline is 2 s shorter.
+
+### Stored camera settings and re-apply
+DevicePrefs gains camera?: { [controlId]: { auto: boolean; value: number | null; unit } }, only controls the user changed through the app, written after a successful write. Choosing auto keeps the stored manual value. A prefs file without the section loads; the section is left out when empty.
+The camera forgets its settings when it loses power [OBS]. Once per connect, after the first successful controls read, with the module and allowDeviceWrites on, the worker writes the stored settings: exposureTimeAbsolute, whiteBalanceTemperature, gain, then the rest in control order (reset uses the same order). A connect is: the camera appears (also app start with the camera present, the module switched on, two cameras going back to one), a video device arrival or removal event while exactly one camera is present (hotplug counts KSCATEGORY_VIDEO_CAMERA or video4linux events only, so any video device counts and HID devices never do), or allowDeviceWrites going from off to on with the camera present. Restores are at least 10 s apart; inside the gap the restore waits and runs when the gap has passed. Skipped with one log line: not writable now, stored unit differs, value refused by the policy. A failure does not stop the rest; no retry until the next connect. Then the controls are read once and published. A restore that is still owed (connect read failed) runs after the next successful read, from a wake or a refresh. A refresh with nothing owed never writes.
+
+Queue: the worker drains what is waiting before each command. Of several sets of one control only the newest runs; a reset drops the sets queued before it; queued refreshes are answered by one read. Shutdown waits at most 5 s for a camera write in flight.
+
+Reads: presence is PnP/sysfs enumeration only (start, hotplug wake, refresh, every 60 s). Controls and firmware (GET only) are read when the camera appears (also when the module is switched on), on refresh_device, and on a wake after "readFailed". No periodic reads. Before the camera is first seen it is absent from list_devices; after it is unplugged the last values stay with connection "disconnected".
+Tray: "Brio 300", or "Brio 300: <note>" with disconnected, "more than one connected", "controls not available yet" or "read error" (pl: "rozłączona", "podłączono więcej niż jedną", "ustawienia jeszcze niedostępne", "błąd odczytu").
+Hotplug: Windows also registers the KSCATEGORY_VIDEO_CAMERA interface class, Linux also matches subsystem video4linux.
+
 ## Device modules (settings.modules)
-- Settings gains `modules: { logitech: boolean, sony: boolean, keychron: boolean }`, every field default true; a missing `modules` object or field loads as true.
+- Settings gains `modules: { logitech: boolean, sony: boolean, keychron: boolean, camera: boolean }`, every field default true; a missing `modules` object or field loads as true.
 - A module that is off touches no hardware: no HID enumeration, no Bluetooth listing, no reads. The worker publishes no device for it (its slot is cleared) and idles without I/O until `set_settings` turns it on; the change takes effect at once.
 - Logitech: if MyHUB holds the mouse in host mode, the worker first returns it to onboard through the normal return path (no setting needed, prefs are not changed), then drops the session and the HID context.
 - Sony: the RFCOMM session is closed and `list_paired` is not called. Keychron: the USB or receiver session is closed and nothing is enumerated.

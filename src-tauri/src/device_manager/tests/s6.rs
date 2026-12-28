@@ -1688,6 +1688,7 @@ fn host_prefs() -> DevicePrefs {
         report_rate_hz: Some(500),
         mode: OnboardMode::Host,
         profile: None,
+        camera: Default::default(),
     }
 }
 

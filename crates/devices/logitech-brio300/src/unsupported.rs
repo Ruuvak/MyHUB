@@ -1,5 +1,6 @@
 use crate::{
-    CheckedXuRequest, ControlReading, Descriptors, DeviceNode, ProbeError, RawDescriptors, XuNode,
+    CheckedControlWrite, CheckedXuRequest, ControlReading, Descriptors, DeviceNode, ProbeError,
+    RawDescriptors, XuNode,
 };
 
 const MESSAGE: &str = "not implemented on this platform";
@@ -34,5 +35,9 @@ impl XuSession {
 }
 
 pub fn read_privacy() -> Result<Option<bool>, ProbeError> {
+    Err(ProbeError::Unsupported(MESSAGE))
+}
+
+pub fn write_control(_write: &CheckedControlWrite) -> Result<ControlReading, ProbeError> {
     Err(ProbeError::Unsupported(MESSAGE))
 }

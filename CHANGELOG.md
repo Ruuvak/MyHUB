@@ -2,6 +2,17 @@
 
 All notable changes to MyHUB are listed here, newest first. The format follows Keep a Changelog and the versions follow SemVer.
 
+## Unreleased
+
+### Added
+
+* Logitech Brio 300 webcam (USB 046D:0942) as a fourth device family, with its own module switch in Settings. The card shows brightness, contrast, saturation, sharpness, gain, white balance, exposure, backlight compensation, power line frequency, low light and the firmware version.
+* Brio 300: brightness, contrast, saturation, sharpness, gain, white balance, exposure and backlight compensation can be changed from the card when device writes are on. Power line frequency and low light are shown read only. A reset button returns white balance and exposure to auto and the other controls to the defaults the camera reports.
+* Brio 300: the camera forgets image settings when it is unplugged, so MyHUB stores the settings changed in the app and applies them again each time the camera connects.
+* Brio 300: a live preview in the card, started with a button. The stream stops when the card is left, the camera is unplugged or the window is hidden to the tray.
+* Hotplug also follows video devices (the camera interface class on Windows, video4linux on Linux).
+* Linux: the .deb depends on gstreamer1.0-plugins-good and gstreamer1.0-pipewire for the preview. On Linux the camera card shows the firmware version only; image controls and the preview are not tested there yet.
+
 ## 0.2.0
 
 ### Added

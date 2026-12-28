@@ -1,4 +1,4 @@
-import { GameController, Headset, Keyboard, Mouse, type Icon } from "@phosphor-icons/react";
+import { GameController, Headset, Keyboard, Mouse, Webcam, type Icon } from "@phosphor-icons/react";
 import type { DeviceKind } from "../lib/types";
 
 const icons: Record<DeviceKind, Icon> = {
@@ -6,6 +6,7 @@ const icons: Record<DeviceKind, Icon> = {
   keyboard: Keyboard,
   headset: Headset,
   gamepad: GameController,
+  camera: Webcam,
 };
 
 /** Phosphor icon for a device kind, 18px by default. */

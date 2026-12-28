@@ -216,6 +216,7 @@ fn shell(transport: &str, protocol: String, connected: bool, view: KeyboardView)
         onboard: None,
         headset: None,
         keyboard: Some(view),
+        camera: None,
     }
 }
 

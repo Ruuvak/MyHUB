@@ -39,6 +39,7 @@ pub struct Modules {
     pub logitech: bool,
     pub sony: bool,
     pub keychron: bool,
+    pub camera: bool,
 }
 
 impl Default for Modules {
@@ -47,6 +48,7 @@ impl Default for Modules {
             logitech: true,
             sony: true,
             keychron: true,
+            camera: true,
         }
     }
 }
@@ -136,6 +138,7 @@ fn modules_from(value: Option<&serde_json::Value>) -> Modules {
         logitech: flag("logitech"),
         sony: flag("sony"),
         keychron: flag("keychron"),
+        camera: flag("camera"),
     }
 }
 
@@ -210,7 +213,11 @@ fn write_atomic(path: &Path, json: &str) -> io::Result<()> {
 pub const DEVICES_DIR: &str = "devices";
 
 /// Device ids the manager knows. Only these get a prefs file.
-pub const KNOWN_DEVICE_IDS: &[&str] = &[logitech_g502x::DEVICE_ID, sony_wf_c710n::DEVICE_ID];
+pub const KNOWN_DEVICE_IDS: &[&str] = &[
+    logitech_g502x::DEVICE_ID,
+    sony_wf_c710n::DEVICE_ID,
+    logitech_brio300::DEVICE_ID,
+];
 
 /// Path of the prefs file of one device: `<config_dir>/devices/<id>.json`.
 /// `None` for an id the manager does not know, or that is not a plain
@@ -399,6 +406,7 @@ mod tests {
                 logitech: false,
                 sony: true,
                 keychron: false,
+                camera: false,
             },
         };
         save_to(&dir.file(), &wanted).unwrap();
@@ -422,7 +430,7 @@ mod tests {
         let json = serde_json::to_string(&Settings::default()).unwrap();
         assert_eq!(
             json,
-            r#"{"theme":"system","language":"auto","closeToTray":true,"startMinimized":false,"allowDeviceWrites":false,"restoreLastMode":true,"launchAtLogin":true,"modules":{"logitech":true,"sony":true,"keychron":true}}"#
+            r#"{"theme":"system","language":"auto","closeToTray":true,"startMinimized":false,"allowDeviceWrites":false,"restoreLastMode":true,"launchAtLogin":true,"modules":{"logitech":true,"sony":true,"keychron":true,"camera":true}}"#
         );
     }
 
@@ -486,7 +494,7 @@ mod tests {
     #[test]
     fn modules_default_on_and_old_files_stay_lenient() {
         let d = Settings::default().modules;
-        assert!(d.logitech && d.sony && d.keychron);
+        assert!(d.logitech && d.sony && d.keychron && d.camera);
         let old = Settings::from_json_lenient(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(old.modules, Modules::default());
         let partial =
@@ -496,7 +504,8 @@ mod tests {
             Modules {
                 logitech: true,
                 sony: false,
-                keychron: true
+                keychron: true,
+                camera: true
             }
         );
         let strict: Settings = serde_json::from_str(r#"{"modules":{"logitech":false}}"#).unwrap();
@@ -535,6 +544,7 @@ mod tests {
             report_rate_hz: Some(500),
             mode: myhub_core::OnboardMode::Host,
             profile: Some(3),
+            camera: Default::default(),
         };
         save_prefs(&path, &prefs).unwrap();
         assert!(!path.with_file_name("logitech-g502x.json.tmp").exists());

@@ -20,7 +20,7 @@ const ID_CHECK_UPDATES: &str = "check-updates";
 pub const ID_DEVICES_STATUS: &str = "devices-status";
 /// Most device status rows the menu shows. Rows beyond the first sit in the menu only while
 /// they have a line.
-pub const MAX_STATUS_ROWS: usize = 3;
+pub const MAX_STATUS_ROWS: usize = 4;
 /// Menu index of the first extra status row: after flyout, show and the first status row.
 const EXTRA_STATUS_POSITION: usize = 3;
 

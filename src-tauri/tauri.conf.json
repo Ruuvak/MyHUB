@@ -37,7 +37,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; media-src 'self' mediastream:"
     }
   },
   "plugins": {
@@ -64,6 +64,7 @@
     ],
     "linux": {
       "deb": {
+        "depends": ["gstreamer1.0-plugins-good", "gstreamer1.0-pipewire"],
         "files": {
           "/usr/lib/udev/rules.d/70-myhub.rules": "linux/70-myhub.rules"
         },

@@ -1,4 +1,4 @@
-//! Read-only probe for the Logitech Brio 300.
+//! Probe for the Logitech Brio 300. Read only except `set ... --write`.
 //!
 //! Usage:
 //! `brio_probe list`
@@ -6,6 +6,7 @@
 //! `brio_probe controls [--json]`
 //! `brio_probe xu`
 //! `brio_probe privacy`
+//! `brio_probe set <control> <value[:unit]|auto> [--write]`
 //!
 //! * `list`: the camera's device and interface nodes with their drivers. The serial
 //!   number is masked.
@@ -23,33 +24,53 @@
 //!   selector and query come from the allowlist only, never from the command line.
 //! * `privacy`: the state of the privacy shutter.
 //!
-//! Nothing is ever written to the camera.
+//! * `set`: one standard image control, named as `controls` prints it (case ignored).
+//!   Without `--write` it prints the range, the current value, the request and the
+//!   policy's verdict, writes nothing and exits 0. With `--write` it writes once and
+//!   reads back; a refusal or a different read-back is a failure (Windows only for now).
+//!   A value without a unit is `raw`. Where `controls` shows another unit it must be
+//!   named, e.g. `-5:log2s` for the exposure time on Windows. Nothing is converted.
+//!
+//! WRITING REQUIRES EXPLICIT USER APPROVAL for each run. No other command writes.
 //!
 //! Exit codes: 0 ok, 1 no camera found, 2 bad arguments, 3 failure.
 
 use std::process::ExitCode;
 
 use logitech_brio300::{
-    CheckedXuRequest, ControlReading, DISPLAY_NAME, ProbeError, XuNode, XuQuery, XuSession,
-    find_cameras, read_config_descriptor, read_controls, read_privacy,
+    CheckedXuRequest, ControlId, ControlPolicy, ControlReading, DISPLAY_NAME, ProbeError,
+    ValueUnit, WriteDenied, WriteRequest, XuNode, XuQuery, XuSession, find_cameras,
+    read_config_descriptor, read_controls, read_privacy, write_control,
 };
 use uvc_proto::{
     ControlBit, Descriptors, DeviceDescriptor, XuPolicy, XuUnit, parse_configuration, parse_device,
 };
 
-const USAGE: &str =
-    "usage: brio_probe list | descriptors [--json] [--raw] | controls [--json] | xu | privacy";
+const USAGE: &str = "usage: brio_probe list | descriptors [--json] [--raw] | controls [--json] | xu | privacy | set <control> <value[:unit]|auto> [--write]";
 
 enum Command {
     List,
-    Descriptors { json: bool, raw: bool },
-    Controls { json: bool },
+    Descriptors {
+        json: bool,
+        raw: bool,
+    },
+    Controls {
+        json: bool,
+    },
     Xu,
     Privacy,
+    Set {
+        control: ControlId,
+        request: WriteRequest,
+        write: bool,
+    },
 }
 
 fn parse_args(args: &[String]) -> Option<Command> {
     let (name, flags) = args.split_first()?;
+    if name == "set" {
+        return parse_set(flags);
+    }
     let allowed: &[&str] = match name.as_str() {
         "descriptors" => &["--json", "--raw"],
         "controls" => &["--json"],
@@ -74,6 +95,28 @@ fn parse_args(args: &[String]) -> Option<Command> {
     }
 }
 
+fn parse_set(args: &[String]) -> Option<Command> {
+    let (control, value, write) = match args {
+        [control, value] => (control, value, false),
+        [control, value, flag] if flag == "--write" => (control, value, true),
+        _ => return None,
+    };
+    let request = if value.eq_ignore_ascii_case("auto") {
+        WriteRequest::Auto
+    } else {
+        let (number, unit) = match value.split_once(':') {
+            Some((number, label)) => (number, ValueUnit::from_label(label)?),
+            None => (value.as_str(), ValueUnit::Raw),
+        };
+        WriteRequest::Manual(number.parse().ok()?, unit)
+    };
+    Some(Command::Set {
+        control: ControlId::from_name(control)?,
+        request,
+        write,
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = parse_args(&args) else {
@@ -86,6 +129,11 @@ fn main() -> ExitCode {
         Command::Controls { json } => controls(json),
         Command::Xu => xu(),
         Command::Privacy => privacy(),
+        Command::Set {
+            control,
+            request,
+            write,
+        } => set(control, request, write),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -271,8 +319,12 @@ fn print_control(reading: &ControlReading) {
         None => "-",
     };
     println!(
-        "{name:<24} min {} max {} step {} default {} current {current}  caps {caps}  now {mode}",
-        r.min, r.max, r.step, r.default
+        "{name:<24} unit {:<5} min {} max {} step {} default {} current {current}  caps {caps}  now {mode}",
+        r.unit.label(),
+        r.min,
+        r.max,
+        r.step,
+        r.default
     );
 }
 
@@ -393,5 +445,36 @@ fn privacy() -> Result<()> {
         Some(false) => println!("privacy shutter: open"),
         None => println!("privacy shutter: not reported by the driver"),
     }
+    Ok(())
+}
+
+fn set(control: ControlId, request: WriteRequest, write: bool) -> Result<()> {
+    let before = read_controls()?
+        .into_iter()
+        .find(|reading| reading.id == control);
+    let verdict = match &before {
+        Some(reading) => {
+            print!("before:    ");
+            print_control(reading);
+            ControlPolicy::check_write(control, request, reading)
+        }
+        None => Err(WriteDenied::Unsupported),
+    };
+    let requested = match request {
+        WriteRequest::Manual(value, unit) => format!("{value} {} (manual)", unit.label()),
+        WriteRequest::Auto => "auto".to_owned(),
+    };
+    println!("requested: {control:?} = {requested}");
+    if !write {
+        match verdict {
+            Ok(_) => println!("dry run: allowed; add --write to send it. Nothing was written."),
+            Err(denied) => println!("dry run: refused: {denied}. Nothing was written."),
+        }
+        return Ok(());
+    }
+    let checked = verdict.map_err(ProbeError::from)?;
+    let after = write_control(&checked)?;
+    print!("read back: ");
+    print_control(&after);
     Ok(())
 }

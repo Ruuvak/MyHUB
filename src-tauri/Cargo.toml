@@ -27,6 +27,8 @@ tauri-plugin-autostart = "2"
 myhub-rfcomm = { workspace = true }
 sony-wf-c710n = { path = "../crates/devices/sony-wf-c710n" }
 keychron-k2he = { workspace = true }
+logitech-brio300 = { workspace = true }
+uvc-proto = { workspace = true }
 tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [dev-dependencies]
@@ -41,3 +43,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Devices
 [target.'cfg(target_os = "linux")'.dependencies]
 udev = "=0.9.3"
 libc = "0.2"
+# Media streams of the webview (src/lib.rs); the version tauri already uses (Cargo.lock).
+webkit2gtk = "2"

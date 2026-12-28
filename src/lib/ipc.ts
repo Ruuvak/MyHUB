@@ -4,6 +4,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AccessIssue,
   AppInfo,
+  CameraControl,
+  CameraView,
   DeviceDetail,
   DevicePrefs,
   DeviceSummary,
@@ -24,7 +26,7 @@ import type {
 
 // DEV PREVIEW ONLY: used when the UI runs in a plain browser (no Tauri). Settings live in memory
 // and are lost on reload. Devices come from a fixture only when the URL has ?demo=g502x,
-// ?demo=g502x-off, ?demo=sony, ?demo=sony-off, ?demo=k2he, ?demo=k2he-busy or ?demo=all (all devices), otherwise the list is empty. Never reached inside the real app.
+// ?demo=g502x-off, ?demo=sony, ?demo=sony-off, ?demo=k2he, ?demo=k2he-busy, ?demo=brio300, ?demo=brio300-failed or ?demo=all (all devices), otherwise the list is empty. Never reached inside the real app.
 const previewDefaults: Settings = {
   theme: "system",
   language: "auto",
@@ -33,7 +35,7 @@ const previewDefaults: Settings = {
   launchAtLogin: true,
   allowDeviceWrites: false,
   restoreLastMode: true,
-  modules: { logitech: true, sony: true, keychron: true },
+  modules: { logitech: true, sony: true, keychron: true, camera: true },
 };
 let previewSettings: Settings = { ...previewDefaults };
 
@@ -139,18 +141,35 @@ function withPreviewKeyboard(keyboard: KeyboardView): KeyboardView {
   return { ...keyboard, he, lighting };
 }
 
+// Dev preview only: what setCameraControl and resetCameraControls "wrote", by control id.
+const previewCamera = new Map<string, Pick<CameraControl, "auto" | "current">>();
+const PREVIEW_CAMERA_FIXED = ["powerLineFrequency", "autoExposurePriority"];
+
+/** Dev preview only: the camera fixture with the written values, writable as the backend would mark it. */
+function withPreviewCamera(camera: CameraView, readOnly: boolean): CameraView {
+  const controls = camera.controls.map((c) => ({
+    ...c,
+    ...previewCamera.get(c.id),
+    writable: !readOnly && !PREVIEW_CAMERA_FIXED.includes(c.id),
+  }));
+  return { ...camera, controls };
+}
+
 /** Dev preview only: the fixture with applied values and a readOnly flag derived like the backend does. */
 async function previewDetail(id: string): Promise<DeviceDetail | null> {
   if (!previewDemo()) return null;
   const detail = (await loadFixture()).demoDetails(previewDemo()).find((d) => d.id === id);
   if (!detail) return null;
   const connected = detail.connection === "connected";
+  // Dev only: `&writes=1` makes a headset, keyboard or camera fixture writable without turning the setting on.
+  const forced = (detail.headset || detail.keyboard || detail.camera) && new URLSearchParams(window.location.search).get("writes") === "1";
+  const readOnly = !((previewSettings.allowDeviceWrites || forced) && connected);
   return {
     ...detail,
     headset: detail.headset && { ...detail.headset, ...previewHeadset },
     keyboard: detail.keyboard && withPreviewKeyboard(detail.keyboard),
-    // Dev only: `&writes=1` makes a headset or keyboard fixture writable without turning the setting on.
-    readOnly: !((previewSettings.allowDeviceWrites || ((detail.headset || detail.keyboard) && new URLSearchParams(window.location.search).get("writes") === "1")) && connected),
+    camera: detail.camera && withPreviewCamera(detail.camera, readOnly),
+    readOnly,
     dpi: detail.dpi && { ...detail.dpi, current: previewApplied.dpi ?? detail.dpi.current },
     reportRate: detail.reportRate && { ...detail.reportRate, currentHz: previewApplied.reportRateHz ?? detail.reportRate.currentHz },
     onboard: detail.onboard && previewApplied.host ? { ...detail.onboard, mode: "host" } : detail.onboard,
@@ -388,6 +407,11 @@ export function onDeviceDetailChanged(cb: (detail: DeviceDetail) => void): Promi
   return subscribe<DeviceDetail>("device-detail-changed", cb);
 }
 
+/** Sent to the main window when it hides to the tray: the camera preview must stop. */
+export function onMainWindowHidden(cb: () => void): Promise<() => void> {
+  return subscribe<null>("main-window-hidden", () => cb());
+}
+
 /** Sent to the main window with the device id to select. */
 export function onSelectDevice(cb: (id: string) => void): Promise<() => void> {
   return subscribe<string>("select-device", cb);
@@ -542,4 +566,50 @@ export function onAccessIssuesChanged(cb: (issues: AccessIssue[]) => void): Prom
 export function saveUdevRule(): Promise<string> {
   if (!isTauri()) return Promise.resolve("~/Downloads/70-myhub.rules");
   return invoke<string>("save_udev_rule");
+}
+
+/** One change of a webcam control: hand it to the camera's auto mode, or set a value. */
+export type CameraChange = { auto: true } | { value: number; unit: CameraControl["unit"] };
+
+/** Dev preview only: the camera detail, or the error the backend gives. */
+async function previewCameraGate(id: string): Promise<DeviceDetail & { camera: CameraView }> {
+  await wait(300);
+  const detail = await previewDetail(id);
+  if (!detail?.camera) throw "notSupported";
+  if (detail.readOnly) throw detail.connection !== "connected" ? "disconnected" : "writesDisabled";
+  return { ...detail, camera: detail.camera };
+}
+
+/**
+ * Changes one webcam control and stores it for the next connect. Rejects with "writesDisabled", "disconnected",
+ * "notSupported", "outOfRange", "verifyFailed" or "deviceError:<kind>".
+ */
+export async function setCameraControl(id: string, control: string, change: CameraChange): Promise<DeviceDetail> {
+  if (!isTauri()) {
+    const detail = await previewCameraGate(id);
+    const target = detail.camera.controls.find((c) => c.id === control);
+    if (!target?.writable) throw "notSupported";
+    if ("auto" in change) {
+      if (!target.canAuto) throw "notSupported";
+      previewCamera.set(control, { auto: true, current: target.current });
+    } else {
+      const { value, unit } = change;
+      if (unit !== target.unit || value < target.min || value > target.max || (value - target.min) % target.step !== 0) throw "outOfRange";
+      previewCamera.set(control, { auto: false, current: value });
+    }
+    return (await previewDetail(id)) ?? detail;
+  }
+  return invoke<DeviceDetail>("set_camera_control", { id, control, ...change });
+}
+
+/** Puts the writable webcam controls back to auto or their defaults. Same errors, plus "deviceError:reset". */
+export async function resetCameraControls(id: string): Promise<DeviceDetail> {
+  if (!isTauri()) {
+    const detail = await previewCameraGate(id);
+    for (const c of detail.camera.controls) {
+      if (c.writable) previewCamera.set(c.id, c.canAuto ? { auto: true, current: c.current } : { auto: false, current: c.default });
+    }
+    return (await previewDetail(id)) ?? detail;
+  }
+  return invoke<DeviceDetail>("reset_camera_controls", { id });
 }

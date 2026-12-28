@@ -98,3 +98,22 @@ export function keyboardErrorMessage(error: unknown): { key: MessageKey; vars?: 
   if (code.startsWith("deviceError:")) return { key: "keyboard.err.device", vars: { code: code.slice("deviceError:".length) } };
   return { key: "keyboard.err.unknown" };
 }
+
+const cameraErrorKeys = {
+  writesDisabled: "camera.err.writesDisabled",
+  disconnected: "camera.err.disconnected",
+  notSupported: "camera.err.notSupported",
+  outOfRange: "camera.err.outOfRange",
+  verifyFailed: "camera.err.verifyFailed",
+  "deviceError:timeout": "camera.err.timeout",
+  "deviceError:reset": "camera.err.reset",
+} as const satisfies Record<string, MessageKey>;
+
+/** Maps a set_camera_control or reset_camera_controls error code to a localized message key plus placeholder values. */
+export function cameraErrorMessage(error: unknown): { key: MessageKey; vars?: Record<string, string> } {
+  const code = errorCode(error);
+  const known = (cameraErrorKeys as Record<string, MessageKey | undefined>)[code];
+  if (known) return { key: known };
+  if (code.startsWith("deviceError:")) return { key: "camera.err.device", vars: { code: code.slice("deviceError:".length) } };
+  return { key: "camera.err.unknown" };
+}

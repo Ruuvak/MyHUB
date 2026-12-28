@@ -2298,6 +2298,7 @@ dependencies = [
  "keychron-k2he",
  "keychron-proto",
  "libc",
+ "logitech-brio300",
  "logitech-g502x",
  "myhub-core",
  "myhub-rfcomm",
@@ -2313,6 +2314,8 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "udev",
+ "uvc-proto",
+ "webkit2gtk",
  "windows-sys 0.61.2",
 ]
 
